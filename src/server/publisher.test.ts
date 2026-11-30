@@ -46,6 +46,37 @@ describe('resolveRunPublishMessage', () => {
     expect(resolveRunPublishMessage(stdout)).toBe(SUMMARY)
   })
 
+  it('does not publish narration that follows a repeated opening tag', () => {
+    const stdout = [
+      'Let me emit the provisional publish block.',
+      '<!--CONDUIT:PUBLISH-->',
+      'provisional summary',
+      '<!--/CONDUIT:PUBLISH-->',
+      'Now emitting the final verified publish block.',
+      '<!--CONDUIT:PUBLISH-->',
+      SUMMARY,
+      '<!--CONDUIT:PUBLISH-->',
+      'Worktree cleaned up. Patrol run complete.',
+      '',
+      '**Summary:** Maintained one PR and created one issue.',
+    ].join('\n')
+    expect(resolveRunPublishMessage(stdout)).toBe(SUMMARY)
+  })
+
+  it('pairs blocks in order, so a later stray opener starts a new block', () => {
+    const stdout = [
+      '<!--CONDUIT:PUBLISH-->',
+      'first',
+      '<!--CONDUIT:PUBLISH-->',
+      'narration between blocks',
+      '<!--CONDUIT:PUBLISH-->',
+      'second',
+      '<!--/CONDUIT:PUBLISH-->',
+      'trailing narration',
+    ].join('\n')
+    expect(resolveRunPublishMessage(stdout)).toBe('second')
+  })
+
   it('accepts CONDUIT:END as a closer (Sentrypede loop-30 leak)', () => {
     const stdout = [
       'Starting a Sentry Patrol iteration.',

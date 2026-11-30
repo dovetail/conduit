@@ -64,14 +64,24 @@ export function resolveRunPublishMessage(stdout: string): string | null {
   const markers = findPublishMarkers(stdout)
   if (markers.length === 0) return stdout
 
-  const opens = markers.filter((m) => m.kind === 'open')
-  if (opens.length === 0) return stdout
+  if (!markers.some((m) => m.kind === 'open')) return stdout
 
-  for (let i = opens.length - 1; i >= 0; i--) {
-    const open = opens[i]
-    const next = markers.find((m) => m.index >= open.end)
-    const raw = next ? stdout.slice(open.end, next.index) : stdout.slice(open.end)
-    const content = raw.trim()
+  // Pair markers in order: whatever marker follows an opener closes it, so a
+  // repeated opener used as a closer can't start a block of trailing narration.
+  const blocks: string[] = []
+  let openEnd: number | null = null
+  for (const marker of markers) {
+    if (openEnd === null) {
+      if (marker.kind === 'open') openEnd = marker.end
+      continue
+    }
+    blocks.push(stdout.slice(openEnd, marker.index))
+    openEnd = null
+  }
+  if (openEnd !== null) blocks.push(stdout.slice(openEnd))
+
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const content = blocks[i].trim()
     if (content) return content
   }
 
