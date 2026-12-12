@@ -11,6 +11,7 @@ A self-hosted web app for managing and running AI CLI agents (Claude Code, Amp, 
 - **MCP management** — global and per-agent servers with OAuth support and health indicators
 - **Pluggable execution** — run agents in-process, on remote workers, or as ephemeral EKS Jobs / Fargate tasks
 - **Scheduled runs** — cron triggers per agent
+- **Reports** — run counts, success rates, tokens, and cost across agents you can access, plus a per-agent tab
 - **Publish targets** — deliver agent output to Slack, email (SMTP), or signed webhooks
 - **Managed repositories** — run agents against git repos with PAT, SSH, or GitHub App auth
 - **GitHub Gist integration** — save/load/browse prompts; AI-assisted prompt crafting

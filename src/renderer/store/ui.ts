@@ -12,6 +12,7 @@ interface UIState {
   showGlobalMcpManager: boolean
   showPublishTargets: boolean
   showRepositories: boolean
+  showReports: boolean
   showSettings: boolean
   // Actions
   selectAgent: (id: string | null) => void
@@ -22,6 +23,7 @@ interface UIState {
   setShowGlobalMcpManager: (show: boolean) => void
   setShowPublishTargets: (show: boolean) => void
   setShowRepositories: (show: boolean) => void
+  setShowReports: (show: boolean) => void
   setShowSettings: (show: boolean) => void
 }
 
@@ -81,22 +83,24 @@ interface UrlState {
   globalMcps: boolean
   publishTargets: boolean
   repositories: boolean
+  reports: boolean
   settings: boolean
 }
 
 function readUrlState(): UrlState {
-  const empty: UrlState = { agentId: null, runId: null, globalMcps: false, publishTargets: false, repositories: false, settings: false }
+  const empty: UrlState = { agentId: null, runId: null, globalMcps: false, publishTargets: false, repositories: false, reports: false, settings: false }
   if (typeof window === 'undefined') return empty
   const path = window.location.pathname
   const globalMcps = path === '/global-mcps'
   const publishTargets = path === '/publish-targets'
   const repositories = path === '/repositories'
+  const reports = path === '/reports'
   const settings = path === '/settings'
   // /agents/:agentId/runs/:runId (deep link to a run) or /agents/:agentId
   const runMatch = path.match(/^\/agents\/([^/]+)\/runs\/([^/]+)$/)
   if (runMatch) return { ...empty, agentId: runMatch[1], runId: runMatch[2] }
   const agentMatch = path.match(/^\/agents\/([^/]+)$/)
-  return { ...empty, agentId: agentMatch ? agentMatch[1] : null, globalMcps, publishTargets, repositories, settings }
+  return { ...empty, agentId: agentMatch ? agentMatch[1] : null, globalMcps, publishTargets, repositories, reports, settings }
 }
 
 function pushUrl(path: string) {
@@ -116,6 +120,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   showGlobalMcpManager: initialUrl.globalMcps,
   showPublishTargets: initialUrl.publishTargets,
   showRepositories: initialUrl.repositories,
+  showReports: initialUrl.reports,
   showSettings: initialUrl.settings,
 
   // activeRunId/viewedRunId belong to the agent they were selected under, so
@@ -123,7 +128,7 @@ export const useUIStore = create<UIState>((set, get) => ({
   // from the previous one.
   selectAgent: (id) => {
     pushUrl(id ? `/agents/${id}` : '/')
-    set({ selectedAgentId: id, activeRunId: null, viewedRunId: null, showGlobalMcpManager: false, showPublishTargets: false, showRepositories: false, showSettings: false })
+    set({ selectedAgentId: id, activeRunId: null, viewedRunId: null, showGlobalMcpManager: false, showPublishTargets: false, showRepositories: false, showReports: false, showSettings: false })
   },
 
   setViewedRun: (id) => {
@@ -145,22 +150,27 @@ export const useUIStore = create<UIState>((set, get) => ({
 
   setShowGlobalMcpManager: (show) => {
     pushUrl(show ? '/global-mcps' : '/')
-    set({ showGlobalMcpManager: show, showPublishTargets: false, showRepositories: false, showSettings: false })
+    set({ showGlobalMcpManager: show, showPublishTargets: false, showRepositories: false, showReports: false, showSettings: false })
   },
 
   setShowPublishTargets: (show) => {
     pushUrl(show ? '/publish-targets' : '/')
-    set({ showPublishTargets: show, showGlobalMcpManager: false, showRepositories: false, showSettings: false })
+    set({ showPublishTargets: show, showGlobalMcpManager: false, showRepositories: false, showReports: false, showSettings: false })
   },
 
   setShowRepositories: (show) => {
     pushUrl(show ? '/repositories' : '/')
-    set({ showRepositories: show, showGlobalMcpManager: false, showPublishTargets: false, showSettings: false })
+    set({ showRepositories: show, showGlobalMcpManager: false, showPublishTargets: false, showReports: false, showSettings: false })
+  },
+
+  setShowReports: (show) => {
+    pushUrl(show ? '/reports' : '/')
+    set({ showReports: show, showGlobalMcpManager: false, showPublishTargets: false, showRepositories: false, showSettings: false })
   },
 
   setShowSettings: (show) => {
     pushUrl(show ? '/settings' : '/')
-    set({ showSettings: show, showGlobalMcpManager: false, showPublishTargets: false, showRepositories: false })
+    set({ showSettings: show, showGlobalMcpManager: false, showPublishTargets: false, showRepositories: false, showReports: false })
   },
 
   setTheme: (theme) => {
@@ -195,6 +205,7 @@ if (typeof window !== 'undefined') {
       showGlobalMcpManager: s.globalMcps,
       showPublishTargets: s.publishTargets,
       showRepositories: s.repositories,
+      showReports: s.reports,
       showSettings: s.settings,
     })
   })
