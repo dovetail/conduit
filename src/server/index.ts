@@ -12,6 +12,7 @@ import * as os from 'os'
 import { initDb } from '../main/db/index'
 import { listAgents, getAgent, createAgent, updateAgent, deleteAgent } from '../main/db/queries/agents'
 import { listRuns } from '../main/db/queries/runs'
+import { getReportLeaderboard, getReportStats, getReportTimeSeries } from './reports'
 import { startRunServer, stopRun, setRunFinalizedHook } from './runner'
 import {
   getWorkerControlPlane,
@@ -114,7 +115,10 @@ import type {
   PublishTarget,
   RepositoryInput,
   RepoTestConnectionInput,
+  DateRange,
+  ReportQuery,
   RunnerType,
+  TimeSeriesQuery,
   Trigger,
   RequestContext,
   ShareableEntityType,
@@ -690,6 +694,11 @@ const handlers: Record<string, HandlerFn> = {
 
   // Groups
   'groups:list': async () => enrichGroups(await listGroups()),
+
+  // Reports — scoped to the agents the caller can see.
+  'reports:stats': ([query], _ws, ctx) => getReportStats(query as ReportQuery, ctx),
+  'reports:timeseries': ([query], _ws, ctx) => getReportTimeSeries(query as TimeSeriesQuery, ctx),
+  'reports:leaderboard': ([query], _ws, ctx) => getReportLeaderboard(query as DateRange, ctx),
 
   // MCP OAuth
   'mcp:oauth:startAuth': ([serverId, isGlobal, redirectOrigin], _ws, ctx) =>

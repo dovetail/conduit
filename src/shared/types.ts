@@ -291,6 +291,62 @@ export interface RunUsage {
   apiDurationMs?: number
 }
 
+export interface DateRange {
+  startMs?: number
+  endMs?: number
+}
+
+export interface ReportQuery extends DateRange {
+  /** Restrict to one agent; the caller must be able to access it. Omit for every visible agent. */
+  agentId?: string
+}
+
+export type ReportGroupBy = 'day' | 'week' | 'month'
+
+export interface TimeSeriesQuery extends ReportQuery {
+  groupBy?: ReportGroupBy
+  /** Minutes east of UTC; decides which calendar day or week a run falls into. */
+  utcOffsetMinutes?: number
+}
+
+/**
+ * Aggregates over a set of runs. Tokens are input plus output; prompt-cache
+ * reads are left out because they are re-counted on every turn. Ratios and
+ * averages are null when no run in the set reported the figure, so an unknown
+ * value is never shown as zero.
+ */
+export interface RunStats {
+  totalRuns: number
+  completedRuns: number
+  failedRuns: number
+  /** completed / (completed + failed). Stopped and still-running runs are excluded. */
+  successRate: number | null
+  totalTokens: number
+  avgTokensPerRun: number | null
+  totalCostUsd: number | null
+  avgDurationMs: number | null
+}
+
+export interface TimeSeriesRow {
+  /** `YYYY-MM-DD` for day and week buckets (week starts on Monday), `YYYY-MM` for month. */
+  period: string
+  runCount: number
+  completedCount: number
+  failedCount: number
+  totalTokens: number
+}
+
+export interface LeaderboardRow {
+  agentId: string
+  agentName: string
+  runner: string
+  runCount: number
+  successRate: number | null
+  totalTokens: number
+  totalCostUsd: number | null
+  avgDurationMs: number | null
+}
+
 export interface ExecutionRun {
   id: string
   agentId: string
@@ -886,6 +942,11 @@ export interface ConduitAPI {
   }
   groups: {
     list: () => Promise<Group[]>
+  }
+  reports: {
+    stats: (query: ReportQuery) => Promise<RunStats>
+    timeseries: (query: TimeSeriesQuery) => Promise<TimeSeriesRow[]>
+    leaderboard: (query: DateRange) => Promise<LeaderboardRow[]>
   }
   onShareChange: (cb: (payload: { entityType: ShareableEntityType; entityId: string }) => void) => () => void
   onEntityChange: (cb: (payload: EntityChangedPayload) => void) => () => void
