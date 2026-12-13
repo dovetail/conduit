@@ -1,5 +1,5 @@
 import React from 'react'
-import { Plus, Sun, Moon, Monitor, Server, Send, FolderGit2, Settings } from 'lucide-react'
+import { Plus, Sun, Moon, Monitor, Server, Send, FolderGit2, Settings, BarChart3 } from 'lucide-react'
 import { Button } from '@renderer/components/ui/button'
 import { AgentList } from '@renderer/components/agents/AgentList'
 import { UserMenu } from '@renderer/components/UserMenu'
@@ -11,7 +11,7 @@ import { useRepositories } from '@renderer/hooks/useRepositories'
 import { cn } from '@renderer/lib/utils'
 
 export function Sidebar() {
-  const { theme, setTheme, selectAgent, showGlobalMcpManager, setShowGlobalMcpManager, showPublishTargets, setShowPublishTargets, showRepositories, setShowRepositories, showSettings, setShowSettings } = useUIStore()
+  const { theme, setTheme, selectAgent, showGlobalMcpManager, setShowGlobalMcpManager, showPublishTargets, setShowPublishTargets, showRepositories, setShowRepositories, showReports, setShowReports, showSettings, setShowSettings } = useUIStore()
   const createAgent = useCreateAgent()
   const { data: globalMcps = [] } = useGlobalMcps()
   const { data: publishTargets = [] } = usePublishTargets()
@@ -85,8 +85,20 @@ export function Sidebar() {
         <AgentList />
       </div>
 
-      {/* Footer: Repos + Global MCPs + Publish Targets */}
+      {/* Footer: Reports + Repos + Global MCPs + Publish Targets */}
       <div className="border-t border-[var(--border)] px-3 py-2 space-y-1">
+        <button
+          onClick={() => setShowReports(true)}
+          className={cn(
+            'w-full flex items-center gap-2 px-2.5 py-2 rounded-md text-xs font-medium transition-colors',
+            showReports
+              ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--bg-secondary)] hover:text-[var(--text-primary)]'
+          )}
+        >
+          <BarChart3 className="h-3.5 w-3.5 flex-shrink-0" />
+          <span className="flex-1 text-left">Reports</span>
+        </button>
         <button
           onClick={() => setShowRepositories(true)}
           className={cn(

@@ -1,5 +1,11 @@
 import type {
   ConduitAPI,
+  DateRange,
+  LeaderboardRow,
+  ReportQuery,
+  RunStats,
+  TimeSeriesQuery,
+  TimeSeriesRow,
   RunOutputPayload,
   RunEventsPayload,
   RunStatusChangePayload,
@@ -380,6 +386,12 @@ export function createWsConduitClient(wsUrl: string): ConduitAPI {
 
     groups: {
       list: () => invoke<Group[]>('groups:list'),
+    },
+
+    reports: {
+      stats: (query: ReportQuery) => invoke<RunStats>('reports:stats', query),
+      timeseries: (query: TimeSeriesQuery) => invoke<TimeSeriesRow[]>('reports:timeseries', query),
+      leaderboard: (query: DateRange) => invoke<LeaderboardRow[]>('reports:leaderboard', query),
     },
 
     onShareChange: (

@@ -3,7 +3,7 @@ import { getDb } from '../index'
 import { runs } from '../schema'
 import type { ExecutionRun, RunStatus, RunUsage, TriggerContext } from '../../../shared/types'
 
-function parseUsage(raw: string | null): RunUsage | undefined {
+export function parseUsage(raw: string | null): RunUsage | undefined {
   if (!raw) return undefined
   try {
     return JSON.parse(raw) as RunUsage

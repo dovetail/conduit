@@ -103,6 +103,9 @@ export const api = {
   get groups() {
     return getConduit().groups
   },
+  get reports() {
+    return getConduit().reports
+  },
   onShareChange: (
     cb: (payload: { entityType: import('@shared/types').ShareableEntityType; entityId: string }) => void
   ): (() => void) => {

@@ -9,6 +9,7 @@ import { RunControls } from '@renderer/components/runs/RunControls'
 import { RunHistory } from '@renderer/components/runs/RunHistory'
 import { RunDetail } from '@renderer/components/runs/RunDetail'
 import { RunLogView } from '@renderer/components/runs/RunLogView'
+import { AgentReports } from '@renderer/components/reports/AgentReports'
 import { useAgent, useDeleteAgent, useCloneAgent } from '@renderer/hooks/useAgents'
 import { useRuns } from '@renderer/hooks/useRuns'
 import { useAuth } from '@renderer/contexts/AuthContext'
@@ -16,7 +17,7 @@ import { useUIStore } from '@renderer/store/ui'
 import { cn } from '@renderer/lib/utils'
 import { api } from '@renderer/lib/ipc'
 
-type Tab = 'configure' | 'runs'
+type Tab = 'configure' | 'runs' | 'reports'
 
 interface MainPanelProps {
   agentId: string
@@ -165,7 +166,7 @@ export function MainPanel({ agentId }: MainPanelProps) {
 
       {/* Tabs */}
       <div className="flex gap-0 border-b border-[var(--border)] px-5 flex-shrink-0">
-        {(['configure', 'runs'] as Tab[]).map((t) => (
+        {(['configure', 'runs', 'reports'] as Tab[]).map((t) => (
           <button
             key={t}
             onClick={() => setTab(t)}
@@ -188,6 +189,8 @@ export function MainPanel({ agentId }: MainPanelProps) {
             <AgentEditor ref={editorRef} agentId={agentId} onSaveStateChange={setSaveState} />
           </div>
         )}
+
+        {tab === 'reports' && <AgentReports agentId={agentId} />}
 
         {tab === 'runs' && (
           <PanelGroup direction="vertical" className="h-full">

@@ -5,6 +5,7 @@ import { MainPanel } from './components/layout/MainPanel'
 import { GlobalMcpManager } from './components/settings/GlobalMcpManager'
 import { PublishTargetManager } from './components/settings/PublishTargetManager'
 import { RepositoryManager } from './components/settings/RepositoryManager'
+import { ReportsDashboard } from './components/reports/ReportsDashboard'
 import { SettingsManager } from './components/settings/SettingsManager'
 import { LoginPage } from './components/LoginPage'
 import { useAuth } from './contexts/AuthContext'
@@ -71,7 +72,7 @@ function EmptyState() {
 
 export default function App() {
   const { isAuthenticated } = useAuth()
-  const { selectedAgentId, selectAgent, showGlobalMcpManager, showPublishTargets, showRepositories, showSettings } = useUIStore()
+  const { selectedAgentId, selectAgent, showGlobalMcpManager, showPublishTargets, showRepositories, showReports, showSettings } = useUIStore()
   const createAgent = useCreateAgent()
 
   const handleNewAgent = useCallback(async () => {
@@ -138,6 +139,8 @@ export default function App() {
           <div className="h-full">
             {showSettings ? (
               <SettingsManager />
+            ) : showReports ? (
+              <ReportsDashboard />
             ) : showRepositories ? (
               <RepositoryManager />
             ) : showGlobalMcpManager ? (
