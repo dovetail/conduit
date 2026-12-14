@@ -596,7 +596,7 @@ describe('Conduit MCP server', () => {
   it('starts runs attributed to the caller', async () => {
     const client = await connect(caller('alice', 'write'))
     const res = await call(client, 'start_run', { agentId: 'a1' })
-    expect(deps.startRun).toHaveBeenCalledWith('a1', 'alice')
+    expect(deps.startRun).toHaveBeenCalledWith('a1', 'alice', { awaitWorker: false })
     expect(res.json.id).toBe('run-new')
   })
 

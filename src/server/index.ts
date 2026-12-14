@@ -189,8 +189,7 @@ if (isMcpEnabled()) {
   app.use(
     CONDUIT_MCP_HTTP_PATH,
     createMcpRouter({
-      startRun: (agentId, startedBy, triggerContext) =>
-        startRunServer(agentId, broadcast, triggerContext, startedBy),
+      startRun: (agentId, startedBy, options) => startRunServer(agentId, broadcast, undefined, startedBy, options),
       stopRun,
       registerTrigger: (trigger) => triggerService.registerTrigger(trigger),
       unregisterTrigger: (triggerId) => triggerService.unregisterTrigger(triggerId),
