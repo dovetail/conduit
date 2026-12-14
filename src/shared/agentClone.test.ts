@@ -12,6 +12,7 @@ const source: AgentConfig = {
   gistId: 'gist-abc',
   workingDir: '/tmp/work',
   publishTargetIds: ['pt-1', 'pt-2'],
+  skillIds: ['builtin:publish-output', 'custom-uuid'],
   repositoryId: 'repo-9',
   effort: 'high',
   enableRepoMcps: true,
@@ -29,6 +30,7 @@ describe('buildCloneInput', () => {
     expect(clone.mcpConfig).toEqual({ mcpServers: { sentry: { url: 'https://mcp.sentry.dev' } } })
     expect(clone.workingDir).toBe('/tmp/work')
     expect(clone.publishTargetIds).toEqual(['pt-1', 'pt-2'])
+    expect(clone.skillIds).toEqual(['builtin:publish-output', 'custom-uuid'])
     expect(clone.repositoryId).toBe('repo-9')
     expect(clone.effort).toBe('high')
     expect(clone.enableRepoMcps).toBe(true)

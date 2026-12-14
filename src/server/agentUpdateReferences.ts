@@ -1,6 +1,6 @@
 import { canAccessEntity } from '../main/db/queries/access'
 import { getPublishTarget } from '../main/db/queries/publishTargets'
-import type { ReferenceViewer } from './agentReferences'
+import { canUseSkill, type ReferenceViewer } from './agentReferences'
 import { ClientError } from './errors'
 
 /**
@@ -21,6 +21,21 @@ export async function assertNewPublishTargetsAllowed(
     const target = await getPublishTarget(id)
     if (!target || !(await canAccessEntity('publishTarget', id, viewer.userId, viewer.userGroupIds))) {
       throw new ClientError('You do not have access to that publish target')
+    }
+  }
+}
+
+/** Same rule as {@link assertNewPublishTargetsAllowed}, for skills. */
+export async function assertNewSkillsAllowed(
+  current: readonly string[] | null | undefined,
+  next: readonly string[] | null | undefined,
+  viewer: ReferenceViewer
+): Promise<void> {
+  const stored = new Set(current ?? [])
+  for (const id of new Set(next ?? [])) {
+    if (stored.has(id)) continue
+    if (!(await canUseSkill(id, viewer))) {
+      throw new ClientError('You do not have access to that skill')
     }
   }
 }

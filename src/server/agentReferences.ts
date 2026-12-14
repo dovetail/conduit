@@ -1,6 +1,8 @@
 import { canAccessEntity } from '../main/db/queries/access'
 import { getPublishTarget } from '../main/db/queries/publishTargets'
 import { getRepository } from '../main/db/queries/repositories'
+import { isBuiltInSkillId } from '../shared/skills'
+import { findBuiltInSkill } from './skills/builtin'
 import type {
   AgentConfig,
   AgentPublishTargetReference,
@@ -12,6 +14,15 @@ import type {
 export interface ReferenceViewer {
   userId: string
   userGroupIds: string[]
+}
+
+/**
+ * Whether the viewer may attach this skill. Shipped skills are open to everyone.
+ * Custom skills follow the usual sharing rules, and an unknown id is never visible.
+ */
+export async function canUseSkill(id: string, viewer: ReferenceViewer): Promise<boolean> {
+  if (isBuiltInSkillId(id)) return findBuiltInSkill(id) !== undefined
+  return canAccessEntity('skill', id, viewer.userId, viewer.userGroupIds)
 }
 
 async function accessFor(

@@ -3,10 +3,14 @@ import type { PublishTarget } from '../shared/types'
 
 vi.mock('../main/db/queries/access', () => ({ canAccessEntity: vi.fn() }))
 vi.mock('../main/db/queries/publishTargets', () => ({ getPublishTarget: vi.fn() }))
+vi.mock('../main/db/queries/repositories', () => ({ getRepository: vi.fn() }))
+vi.mock('./skills/builtin', () => ({
+  findBuiltInSkill: (id: string) => (id === 'builtin:publish-output' ? { id } : undefined),
+}))
 
 import { canAccessEntity } from '../main/db/queries/access'
 import { getPublishTarget } from '../main/db/queries/publishTargets'
-import { assertNewPublishTargetsAllowed } from './agentUpdateReferences'
+import { assertNewPublishTargetsAllowed, assertNewSkillsAllowed } from './agentUpdateReferences'
 import { isClientError } from './errors'
 
 const viewer = { userId: 'user-1', userGroupIds: ['group-1'] }
@@ -19,6 +23,36 @@ beforeEach(() => {
   vi.mocked(canAccessEntity).mockReset()
   vi.mocked(getPublishTarget).mockReset()
   vi.mocked(getPublishTarget).mockImplementation(async (id) => target(id))
+})
+
+describe('assertNewSkillsAllowed', () => {
+  it('allows stored custom skills even when the viewer cannot access them', async () => {
+    vi.mocked(canAccessEntity).mockResolvedValue(false)
+
+    await expect(assertNewSkillsAllowed(['hidden'], ['hidden'], viewer)).resolves.toBeUndefined()
+    expect(canAccessEntity).not.toHaveBeenCalled()
+  })
+
+  it('allows a newly added built-in skill without a sharing check', async () => {
+    vi.mocked(canAccessEntity).mockResolvedValue(false)
+
+    await expect(assertNewSkillsAllowed([], ['builtin:publish-output'], viewer)).resolves.toBeUndefined()
+  })
+
+  it('rejects a newly added custom skill the viewer cannot access', async () => {
+    vi.mocked(canAccessEntity).mockResolvedValue(false)
+
+    const error = await assertNewSkillsAllowed([], ['someone-elses'], viewer).catch((e: unknown) => e)
+
+    expect(isClientError(error)).toBe(true)
+    expect(canAccessEntity).toHaveBeenCalledWith('skill', 'someone-elses', 'user-1', ['group-1'])
+  })
+
+  it('allows a newly added custom skill the viewer can access', async () => {
+    vi.mocked(canAccessEntity).mockResolvedValue(true)
+
+    await expect(assertNewSkillsAllowed(['mine'], ['mine', 'shared'], viewer)).resolves.toBeUndefined()
+  })
 })
 
 describe('assertNewPublishTargetsAllowed', () => {

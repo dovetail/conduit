@@ -179,6 +179,19 @@ export async function initDb(): Promise<void> {
       last_line TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS skills (
+      id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL,
+      content TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL
+    );
+    -- Slugs name the workspace directory a skill materializes into, so they must be unique.
+    CREATE UNIQUE INDEX IF NOT EXISTS skills_slug_unique ON skills (slug);
+
     CREATE TABLE IF NOT EXISTS publish_targets (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -244,6 +257,7 @@ export async function initDb(): Promise<void> {
     ALTER TABLE agents ADD COLUMN IF NOT EXISTS enable_repo_mcps BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE agents ADD COLUMN IF NOT EXISTS description TEXT;
     ALTER TABLE agents ADD COLUMN IF NOT EXISTS deleted_at BIGINT;
+    ALTER TABLE agents ADD COLUMN IF NOT EXISTS skill_ids TEXT;
     ALTER TABLE global_mcp_servers ADD COLUMN IF NOT EXISTS owner_id TEXT;
     ALTER TABLE publish_targets ADD COLUMN IF NOT EXISTS owner_id TEXT;
     ALTER TABLE repositories ADD COLUMN IF NOT EXISTS owner_id TEXT;
