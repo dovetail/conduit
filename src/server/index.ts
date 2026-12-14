@@ -92,7 +92,7 @@ import { authRouter as authRoutes } from './auth/routes'
 import { ensureDevUser, getDevContext } from './auth/devBypass'
 import { canAccessEntity, isEntityOwner } from '../main/db/queries/access'
 import { dropInaccessibleReferences } from './agentCreateReferences'
-import { assertNewPublishTargetsAllowed } from './agentUpdateReferences'
+import { assertNewPublishTargetsAllowed, assertNewSkillsAllowed } from './agentUpdateReferences'
 import { assertAgentRepositoryChangeAllowed, type RepositoryAccessOf } from './agentRepoAccess'
 import { deleteClient as deleteMcpOAuthClient } from '../main/db/queries/mcpOAuthClients'
 import { deleteToken as deleteMcpOAuthToken } from '../main/db/queries/oauthTokens'
@@ -287,13 +287,16 @@ const handlers: Record<string, HandlerFn> = {
       throw new ClientError('Access denied')
     }
     const patch = data as Partial<Omit<AgentConfig, 'id' | 'createdAt' | 'updatedAt'>>
-    if (patch.repositoryId !== undefined || patch.publishTargetIds !== undefined) {
+    if (patch.repositoryId !== undefined || patch.publishTargetIds !== undefined || patch.skillIds !== undefined) {
       const existing = await getAgent(id as string)
       if (patch.repositoryId !== undefined) {
         await assertAgentRepositoryChangeAllowed(existing?.repositoryId, patch.repositoryId, repositoryAccessFor(ctx))
       }
       if (patch.publishTargetIds !== undefined) {
         await assertNewPublishTargetsAllowed(existing?.publishTargetIds, patch.publishTargetIds, ctx)
+      }
+      if (patch.skillIds !== undefined) {
+        await assertNewSkillsAllowed(existing?.skillIds, patch.skillIds, ctx)
       }
     }
     const before = patch.prompt !== undefined ? await getAgent(id as string) : null

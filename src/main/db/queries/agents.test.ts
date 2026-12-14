@@ -101,8 +101,12 @@ vi.mock('./globalMcps', () => ({
 vi.mock('./shares', () => ({
   deleteSharesForEntity: vi.fn(async () => {}),
 }))
+// Only these skill ids exist: one built-in and one custom.
+vi.mock('./skills', () => ({
+  getSkill: async (id: string) => (id === 'builtin:publish-output' || id === 'custom-1' ? { id } : null),
+}))
 
-import { deleteAgent, getAgent, listAgents } from './agents'
+import { createAgent, deleteAgent, getAgent, listAgents, updateAgent } from './agents'
 
 function seed(partial: { id: string; deletedAt?: number | null; name?: string }): void {
   store.set(partial.id, {
@@ -165,5 +169,42 @@ describe('listAgents', () => {
     const list = await listAgents('u1', [])
 
     expect(list.map((a) => a.id)).toEqual(['live'])
+  })
+})
+
+describe('skillIds', () => {
+  const baseInput = {
+    name: 'Agent',
+    runner: 'claude' as const,
+    prompt: 'do the thing',
+    envVars: {},
+    mcpConfig: { mcpServers: {} },
+    enableRepoMcps: false,
+  }
+
+  it('round-trips attached skill ids through create and read', async () => {
+    const created = await createAgent({ ...baseInput, skillIds: ['builtin:publish-output', 'custom-1'] }, 'u1')
+
+    expect((await getAgent(created.id))?.skillIds).toEqual(['builtin:publish-output', 'custom-1'])
+  })
+
+  it('reads an agent with no skill column value as having no skills', async () => {
+    seed({ id: 'legacy' })
+    expect((await getAgent('legacy'))?.skillIds).toBeUndefined()
+  })
+
+  it('clears skills when updated to an empty list', async () => {
+    const created = await createAgent({ ...baseInput, skillIds: ['custom-1'] }, 'u1')
+
+    await updateAgent(created.id, { skillIds: [] })
+
+    expect((await getAgent(created.id))?.skillIds).toEqual([])
+  })
+
+  it('rejects skill ids that name no skill', async () => {
+    await expect(createAgent({ ...baseInput, skillIds: ['custom-1', 'nope'] }, 'u1')).rejects.toThrow(
+      'Unknown skill ids: nope'
+    )
+    await expect(updateAgent('any', { skillIds: ['missing'] })).rejects.toThrow('Unknown skill ids: missing')
   })
 })
