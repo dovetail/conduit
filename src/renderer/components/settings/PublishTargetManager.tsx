@@ -73,6 +73,8 @@ interface FormState {
   slackWebhookUrl: string
   slackChannel: string
   slackIconEmoji: string
+  slackUsername: string
+  slackIconUrl: string
   // Email
   emailSmtpHost: string
   emailSmtpPort: string
@@ -98,6 +100,8 @@ function emptyForm(): FormState {
     slackWebhookUrl: '',
     slackChannel: '',
     slackIconEmoji: ':robot_face:',
+    slackUsername: '',
+    slackIconUrl: '',
     emailSmtpHost: '',
     emailSmtpPort: '587',
     emailSmtpUser: '',
@@ -126,6 +130,8 @@ function formFromTarget(target: PublishTarget): FormState {
       base.slackWebhookUrl = c.webhookUrl ?? ''
       base.slackChannel = c.channel
       base.slackIconEmoji = c.iconEmoji ?? ':robot_face:'
+      base.slackUsername = c.username ?? ''
+      base.slackIconUrl = c.iconUrl ?? ''
       break
     }
     case 'email': {
@@ -160,6 +166,8 @@ function formToConfig(form: FormState): PublishConfig {
         webhookUrl: form.slackWebhookUrl.trim() || undefined,
         channel: form.slackChannel.trim(),
         iconEmoji: form.slackIconEmoji.trim() || undefined,
+        username: form.slackUsername.trim() || undefined,
+        iconUrl: form.slackIconUrl.trim() || undefined,
       } as SlackPublishConfig
     case 'email':
       return {
@@ -247,6 +255,16 @@ function SlackFields({ form, setForm }: { form: FormState; setForm: React.Dispat
       <div className="space-y-1">
         <label className="block text-xs text-[var(--text-secondary)]">Icon Emoji <span className="opacity-60">(optional)</span></label>
         <Input value={form.slackIconEmoji} onChange={e => setForm(f => ({ ...f, slackIconEmoji: e.target.value }))} placeholder=":robot_face:" className="text-xs w-48" />
+      </div>
+      <div className="space-y-1">
+        <label className="block text-xs text-[var(--text-secondary)]">Username <span className="opacity-60">(optional)</span></label>
+        <Input value={form.slackUsername} onChange={e => setForm(f => ({ ...f, slackUsername: e.target.value }))} placeholder="CI beetle" className="text-xs" />
+        <p className="text-[10px] text-[var(--text-secondary)] opacity-70">Needs the chat:write.customize scope on the Slack app. Without it, Slack shows the app's own name.</p>
+      </div>
+      <div className="space-y-1">
+        <label className="block text-xs text-[var(--text-secondary)]">Avatar image URL <span className="opacity-60">(optional)</span></label>
+        <Input value={form.slackIconUrl} onChange={e => setForm(f => ({ ...f, slackIconUrl: e.target.value }))} placeholder="https://example.com/icon.png" className="font-mono text-xs" />
+        <p className="text-[10px] text-[var(--text-secondary)] opacity-70">Public https URL. When set, the icon emoji above is not sent.</p>
       </div>
     </>
   )

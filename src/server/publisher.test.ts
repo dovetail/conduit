@@ -431,6 +431,34 @@ describe('postToSlack threads', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
+  it('sends the configured username and avatar image', async () => {
+    stubSlack({ ok: true, ts: '1700000000.000100' })
+
+    await postToSlack({ ...bot, username: 'Build Bot', iconUrl: 'https://example.com/build.png' }, 'Done')
+
+    expect(requestBody(0)).toMatchObject({ username: 'Build Bot', icon_url: 'https://example.com/build.png' })
+    expect(requestBody(0).icon_emoji).toBeUndefined()
+  })
+
+  it('sends icon_emoji only when no avatar image is configured', async () => {
+    stubSlack({ ok: true, ts: '1700000000.000100' })
+
+    await postToSlack({ ...bot, iconEmoji: ':hammer:' }, 'Done')
+
+    expect(requestBody(0).icon_emoji).toBe(':hammer:')
+    expect(requestBody(0).icon_url).toBeUndefined()
+  })
+
+  it('omits identity overrides when none are configured', async () => {
+    stubSlack({ ok: true, ts: '1700000000.000100' })
+
+    await postToSlack(bot, 'Done')
+
+    expect(requestBody(0)).not.toHaveProperty('username')
+    expect(requestBody(0)).not.toHaveProperty('icon_url')
+    expect(requestBody(0)).not.toHaveProperty('icon_emoji')
+  })
+
   it('does not post the thread when the headline fails', async () => {
     stubSlack({ ok: false, error: 'channel_not_found' })
 

@@ -656,6 +656,16 @@ export interface SlackPublishConfig {
   channel: string
   /** Emoji icon for the bot (e.g. :robot_face:) — optional override */
   iconEmoji?: string
+  /**
+   * Display name for messages from this target. Slack applies it only when the
+   * app has the `chat:write.customize` scope; otherwise the app's own name shows.
+   */
+  username?: string
+  /**
+   * Public image URL for the message avatar. When set, `iconEmoji` is not sent,
+   * because Slack's `icon_emoji` would override `icon_url`.
+   */
+  iconUrl?: string
 }
 
 export interface EmailPublishConfig {
