@@ -392,7 +392,9 @@ async function postSlackMessage(
     unfurl_links: false,
     unfurl_media: false,
   }
-  if (config.iconEmoji) body.icon_emoji = config.iconEmoji
+  if (config.username) body.username = config.username
+  if (config.iconUrl) body.icon_url = config.iconUrl
+  else if (config.iconEmoji) body.icon_emoji = config.iconEmoji
 
   if (config.webhookUrl) {
     const res = await fetch(config.webhookUrl, {
