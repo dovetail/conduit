@@ -77,6 +77,19 @@ describe('resolveRunPublishMessage', () => {
     expect(resolveRunPublishMessage(stdout)).toBe('second')
   })
 
+  it('publishes a closed block over an unclosed block before it', () => {
+    const stdout = [
+      '<!--CONDUIT:PUBLISH-->',
+      '```json',
+      '{ "blocks": [{ "type": "header", "text": { "type": "plain_text", "text": "Draft" } }] }',
+      '```',
+      '<!--CONDUIT:PUBLISH-->',
+      SUMMARY,
+      '<!--/CONDUIT:PUBLISH-->',
+    ].join('\n')
+    expect(resolveRunPublishMessage(stdout)).toBe(SUMMARY)
+  })
+
   it('accepts CONDUIT:END as a closer (Sentrypede loop-30 leak)', () => {
     const stdout = [
       'Starting a Sentry Patrol iteration.',
@@ -154,6 +167,15 @@ describe('selectPublishContent', () => {
     expect(content).toContain('FE bot finished without a publish summary')
     expect(content).toContain('Stopped the noisy monitor.')
     expect(content).not.toContain('Starting the FE-perf loop.')
+  })
+
+  it('ignores structured output before and narration after the publish block', () => {
+    const messages = [
+      '```json\n{ "blocks": [{ "type": "divider" }] }\n```',
+      `<!--CONDUIT:PUBLISH-->\n${SUMMARY}\n<!--/CONDUIT:PUBLISH-->`,
+      'Done. Worktree cleaned up.',
+    ]
+    expect(selectPublishContent(messages, 'FE bot')).toBe(SUMMARY)
   })
 
   it('returns null when there is nothing to post', () => {
@@ -406,13 +428,39 @@ describe('postToSlack threads', () => {
     expect(requestBody(1)).toMatchObject({ channel: 'C123', thread_ts: '1700000000.000100', text: '• detail' })
   })
 
-  it('posts a single message when there is no divider', async () => {
+  it('posts a single message of mrkdwn sections when there is no divider', async () => {
     stubSlack({ ok: true, ts: '1700000000.000100' })
 
-    await postToSlack(bot, 'Just one message')
+    await postToSlack(bot, '## Fast Lane\n\n**5** to approve')
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(requestBody(0)).toEqual({
+      channel: 'C123',
+      text: '*Fast Lane*\n\n*5* to approve',
+      blocks: [{ type: 'section', text: { type: 'mrkdwn', text: '*Fast Lane*\n\n*5* to approve' } }],
+      unfurl_links: false,
+      unfurl_media: false,
+    })
+  })
+
+  it('posts a Block Kit JSON body as one message of text', async () => {
+    stubSlack({ ok: true, ts: '1700000000.000100' })
+    const blockKit = JSON.stringify({ blocks: [{ type: 'header', text: { type: 'plain_text', text: 'Fast Lane' } }, { type: 'divider' }] })
+
+    await postToSlack(bot, blockKit)
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(requestBody(0).thread_ts).toBeUndefined()
+    expect(requestBody(0).blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text: blockKit } }])
+  })
+
+  it('keeps the channel message when the thread reply fails', async () => {
+    stubSlack({ ok: true, ts: '1700000000.000100' }, { ok: false, error: 'msg_too_long' })
+
+    await expect(postToSlack(bot, 'Head\n<!--CONDUIT:THREAD-->\nBody')).rejects.toThrow('msg_too_long')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(requestBody(0)).toMatchObject({ text: 'Head' })
+    expect(requestBody(1)).toMatchObject({ thread_ts: '1700000000.000100', text: 'Body' })
   })
 
   it('posts both parts in one message for a webhook, which cannot reply in a thread', async () => {
