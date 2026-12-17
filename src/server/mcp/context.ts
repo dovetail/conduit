@@ -3,6 +3,7 @@ import { getRun } from '../../main/db/queries/runs'
 import { getTrigger } from '../../main/db/queries/triggers'
 import { canAccessEntity, isEntityOwner } from '../../main/db/queries/access'
 import { DEV_USER_ID } from '../auth/config'
+import type { StartRunOptions } from '../runner'
 import { ClientError } from '../errors'
 import type {
   AgentConfig,
@@ -10,7 +11,6 @@ import type {
   McpAccessTokenScope,
   RequestContext,
   Trigger,
-  TriggerContext,
 } from '../../shared/types'
 
 /** Who is calling the MCP server, resolved from the bearer token (or dev bypass). */
@@ -24,7 +24,7 @@ export interface McpCaller extends RequestContext {
 
 /** Server services the MCP tools act through (injected so tools are testable). */
 export interface McpDeps {
-  startRun: (agentId: string, startedBy: string, triggerContext?: TriggerContext) => Promise<ExecutionRun>
+  startRun: (agentId: string, startedBy: string, options?: StartRunOptions) => Promise<ExecutionRun>
   stopRun: (runId: string) => Promise<void>
   registerTrigger: (trigger: Trigger) => void
   unregisterTrigger: (triggerId: string) => void

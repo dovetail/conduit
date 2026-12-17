@@ -4,7 +4,7 @@ import type { ExecutionRun, RunEvent, RunUsage, TriggerContext, RunnerType, Repo
 import type { RunSpec, WorkspaceSpec, WorkerEventSink, WorkerHandle } from '../shared/worker'
 import { summarizeEvent } from '../shared/runEvents'
 import { formatRunMetering, mergeRunUsage } from '../shared/usage'
-import { createRun, updateRun, updateRunIfRunning, getRunningRunForAgent } from '../main/db/queries/runs'
+import { createRun, getRun, updateRun, updateRunIfRunning, getRunningRunForAgent } from '../main/db/queries/runs'
 import { getAgent } from '../main/db/queries/agents'
 import { getRepository } from '../main/db/queries/repositories'
 import { resolveRunnerCredential } from '../main/db/queries/agentCredentials'
@@ -114,6 +114,16 @@ interface ActiveRun {
 
 // Active runs keyed by runId
 const activeProcesses = new Map<string, ActiveRun>()
+
+/**
+ * Runs accepted by `startRunServer` whose worker has not attached yet, mapped to
+ * the broadcast used for their status updates. `stopRun` consults this for runs
+ * that are not in `activeProcesses` yet.
+ */
+const startingRuns = new Map<string, BroadcastFn>()
+
+/** Runs stopped while their worker was still attaching; cancelled once it attaches. */
+const stopRequestedWhileStarting = new Set<string>()
 
 /** Whether an agent already has a run executing on this pod. One streaming run
  *  per agent at a time: a second concurrent run would double the (multi-GB)
@@ -623,6 +633,15 @@ export function startMcpAuthRefresh(
   orch.onFinalized(() => clearInterval(timer))
 }
 
+export interface StartRunOptions {
+  /**
+   * Defaults to true: the promise settles once the worker has attached. Pass
+   * false to resolve as soon as the run record exists; the worker attaches in
+   * the background and a start failure is recorded on the run.
+   */
+  awaitWorker?: boolean
+}
+
 /**
  * Start an agent run in server mode.
  *
@@ -634,7 +653,8 @@ export async function startRunServer(
   agentId: string,
   broadcast: BroadcastFn,
   triggerContext?: TriggerContext,
-  startedBy?: string
+  startedBy?: string,
+  options: StartRunOptions = {}
 ): Promise<ExecutionRun> {
   // 1. Load agent
   const agent = await getAgent(agentId)
@@ -808,36 +828,69 @@ export async function startRunServer(
     workspace: workspaceSpec,
   }
 
-  let handle: WorkerHandle
-  try {
-    handle = await factory.startRun(spec, orch.sink)
-  } catch (err) {
-    // Rethrown to the caller (WS 'runs:start' handler / triggerService), which
-    // reports it — capturing here too would double-report. The factory rolls
-    // back any workspace/config it created before throwing.
-    // Persist lastLine so a failed start (disk full, clone error) is visible in
-    // run history instead of a blank Failed row — cron retries used to pile up
-    // unlabeled failures while the volume was exhausted.
-    const lastLine = failedStartLastLine(err)
-    orch.emitSystemMessage(lastLine)
-    cleanupRun(runId, undefined, false)
-    orch.abort()
-    await updateRun(runId, { status: 'failed', endedAt: Date.now(), lastLine })
-    broadcast('run:statusChange', { runId, status: 'failed' })
-    throw err
+  const attachWorker = async (): Promise<ExecutionRun> => {
+    startingRuns.set(runId, broadcast)
+    try {
+      let handle: WorkerHandle
+      try {
+        handle = await factory.startRun(spec, orch.sink)
+      } catch (err) {
+        // Rethrown to the caller (WS 'runs:start' handler / triggerService), which
+        // reports it — capturing here too would double-report. The factory rolls
+        // back any workspace/config it created before throwing.
+        // Persist lastLine so a failed start (disk full, clone error) is visible in
+        // run history instead of a blank Failed row — cron retries used to pile up
+        // unlabeled failures while the volume was exhausted.
+        const lastLine = failedStartLastLine(err)
+        orch.emitSystemMessage(lastLine)
+        cleanupRun(runId, undefined, false)
+        orch.abort()
+        if (stopRequestedWhileStarting.delete(runId)) {
+          // stopRun already recorded the run as stopped; keep that terminal status.
+          throw err
+        }
+        await updateRun(runId, { status: 'failed', endedAt: Date.now(), lastLine })
+        broadcast('run:statusChange', { runId, status: 'failed' })
+        throw err
+      }
+
+      if (stopRequestedWhileStarting.delete(runId)) {
+        orch.emitSystemMessage('Run stopped before its worker finished starting.')
+        try {
+          await handle.cancel()
+        } catch (err) {
+          console.error(`[server/runner] Failed to cancel run ${runId}:`, err)
+        }
+        cleanupRun(runId, handle.workspacePath, handle.ephemeral, handle.worktreeClonePath)
+        orch.abort()
+        return (await getRun(runId)) ?? run
+      }
+
+      orch.register(handle)
+      if (refreshableRepo && pushToken && handle.updateRepoToken) {
+        startRepoTokenRefresh(runId, refreshableRepo, handle, orch)
+      }
+      if (mcpOAuthServers.length && handle.updateMcpAuth) {
+        startMcpAuthRefresh(runId, mcpOAuthServers, handle, orch)
+      }
+
+      // Record the resolved workspace path (worker-local for remote factories) and
+      // the executing worker's identity.
+      return await updateRun(runId, { workspacePath: handle.workspacePath, workerId: handle.workerId })
+    } finally {
+      startingRuns.delete(runId)
+    }
   }
 
-  orch.register(handle)
-  if (refreshableRepo && pushToken && handle.updateRepoToken) {
-    startRepoTokenRefresh(runId, refreshableRepo, handle, orch)
+  if (options.awaitWorker === false) {
+    void attachWorker().catch((err: unknown) => {
+      reporter.captureException(err instanceof Error ? err : new Error(String(err)), {
+        tags: { component: 'runner', op: 'attachWorker', runId },
+      })
+    })
+    return run
   }
-  if (mcpOAuthServers.length && handle.updateMcpAuth) {
-    startMcpAuthRefresh(runId, mcpOAuthServers, handle, orch)
-  }
-
-  // Record the resolved workspace path (worker-local for remote factories) and
-  // the executing worker's identity.
-  return await updateRun(runId, { workspacePath: handle.workspacePath, workerId: handle.workerId })
+  return attachWorker()
 }
 
 /**
@@ -847,6 +900,17 @@ export async function startRunServer(
 export async function stopRun(runId: string): Promise<void> {
   const activeRun = activeProcesses.get(runId)
   if (!activeRun) {
+    const startingBroadcast = startingRuns.get(runId)
+    if (startingBroadcast) {
+      stopRequestedWhileStarting.add(runId)
+      const stopped = await updateRunIfRunning(runId, { status: 'stopped', endedAt: Date.now() })
+      if (stopped) {
+        startingBroadcast('run:statusChange', { runId, status: 'stopped' })
+      } else {
+        stopRequestedWhileStarting.delete(runId)
+      }
+      return
+    }
     console.warn(`[server/runner] stopRun called for unknown runId: ${runId}`)
     return
   }

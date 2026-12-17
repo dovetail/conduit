@@ -121,12 +121,12 @@ export function registerRunTools(server: McpServer, env: ToolEnv): void {
     name: 'start_run',
     title: 'Start a run',
     description:
-      'Start a run of an agent now, attributed to you (your stored runner credentials are used). Fails if the agent already has a run in progress. Poll get_run for the outcome.',
+      'Start a run of an agent now, attributed to you (your stored runner credentials are used). Fails if the agent already has a run in progress. Returns as soon as the run is recorded with status running; the worker starts in the background, so poll get_run for the outcome.',
     access: 'write',
     input: { agentId: z.string() },
     run: async ({ agentId }, { caller, deps }) => {
       await requireAgent(caller, agentId)
-      return summarizeRun(await deps.startRun(agentId, caller.userId))
+      return summarizeRun(await deps.startRun(agentId, caller.userId, { awaitWorker: false }))
     },
   })
 
