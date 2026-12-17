@@ -9,19 +9,18 @@
 # vars (set in the BK pipeline UI), not committed here:
 #   ECR_REGISTRY      — ECR registry hostname
 #   ECR_REPO          — ECR repo name
-#   DEPLOY_ROLE_ARN   — IAM role assumed for ECR push + EKS access
-#   CI_BASE_IMAGE     — base image for the deploy step
+#   DEPLOY_ROLE_ARN   — IAM role the deploy step assumes for EKS access
 #   EKS_CLUSTER       — target EKS cluster name
-#   BUILD_QUEUE       — arm64 agent queue for the test step
-#   DEPLOY_QUEUE      — agent queue for the deploy step
 #   SENTRY_AUTH_TOKEN — (optional, secret) enables Sentry source-map upload at
 #                       build time so prod stack traces symbolicate. When unset,
 #                       the build still succeeds and just skips the upload.
 #
-# The image build is pinned to ci-queue (native x86_64) below. It used to
-# share BUILD_QUEUE, which is arm64, so `docker buildx --platform
-# linux/amd64` ran every RUN under QEMU. Claude Code's installer is a Bun
-# binary that segfaults when that emulated CPU has no AVX.
+# Every step runs as a Kubernetes job on the tooling-eks Buildkite cluster, so
+# no step sets a queue. The `dovetail-bk-*` plugin annotations pick the job
+# type: `docker` runs rootless BuildKit with ECR push access, `pulumi` runs
+# with a role that can assume the deployer role. The image build uses an
+# amd64 node so `--platform linux/amd64` runs natively. Under QEMU, Claude
+# Code's installer (a Bun binary) segfaults when the emulated CPU has no AVX.
 #
 # GIT_SHA / Sentry release: the image is tagged and released as $BUILDKITE_COMMIT
 # (passed as the GIT_SHA build arg → baked into the image → Sentry release at
@@ -46,59 +45,64 @@ env:
 steps:
   # ── Test gate — must pass before any image is built or deployed ─────────
   # Unit suites are DB-free (verified: full pass with Postgres stopped), so
-  # no services are needed. node:24-bookworm (not -slim) keeps a C toolchain
-  # available for any npm dep with a native build step.
+  # no services are needed. The default job image provides Node 24.
   - label: ":test_tube: lint + typecheck + unit tests"
     key: test
-    agents:
-      queue: "$BUILD_QUEUE"
     command:
       - npm ci
       - npm run lint
       - npm run typecheck
       - npm test
     plugins:
-      - docker#v5.12.0:
-          platform: linux/arm64
-          image: "node:24-bookworm"
-          workdir: /app
+      - kubernetes:
+          metadata:
+            annotations:
+              dovetail-bk-resource-allocation: 4-cpu-8gi-ram
     timeout_in_minutes: 10
+    retry:
+      automatic:
+        - exit_status: -1 # Controller ended the job before a container exited
+          signal_reason: stack_error
+          limit: 2
+        - exit_status: -7 # Container stopped heartbeating before exit (usually OOM)
+          signal_reason: none
+          limit: 2
 
   # ── Build + push image ─────────────────────────────────────────────────────
-  # Native amd64. ci-queue is the x86_64 fleet (c6id, AVX); the arm64
-  # public queue stays on the test step. Spot reclaim is retried below.
+  # Rootless BuildKit on an amd64 node. The job role pushes to ECR, and the
+  # `ecr-login` credential helper authenticates registry pulls and pushes, so
+  # the step needs no `aws ecr get-login-password`. Pod loss is retried below.
   - label: ":docker: build and push :ecr:"
     key: build
-    agents:
-      queue: "ci-queue"
+    plugins:
+      - kubernetes:
+          metadata:
+            annotations:
+              dovetail-bk-step-type: docker
+              dovetail-bk-architecture: amd64
+              dovetail-bk-resource-allocation: 12-cpu-8gi-ram
     command:
-      - 'echo "--- :docker: Configure buildx"'
-      - docker buildx create --use --name conduit-builder || docker buildx use conduit-builder
-      - 'echo "--- :aws-ecr: Login to ECR"'
-      - aws ecr get-login-password --region "$$AWS_REGION" | docker login --username AWS --password-stdin "$$ECR_REGISTRY"
-      - 'echo "--- :docker: Build linux/amd64 image"'
-      # Pass the Sentry auth token as a BuildKit secret only when it's set, so
-      # the build still works (upload self-skips) for forks/PRs without Sentry.
+      - 'echo "--- :docker: Build and push linux/amd64 image"'
+      # SENTRY_AUTH_TOKEN reaches the pod from the shared job secrets. Pass it
+      # as a BuildKit secret only when it is set, so the build still works
+      # (upload self-skips) when it is missing.
       - |
         SENTRY_SECRET_ARG=""
         if [ -n "$$SENTRY_AUTH_TOKEN" ]; then
           SENTRY_SECRET_ARG="--secret id=sentry_auth_token,env=SENTRY_AUTH_TOKEN"
         fi
-        docker buildx build \
-          --platform "$$IMAGE_PLATFORM" \
-          --tag "$$ECR_REGISTRY/$$ECR_REPO:$$BUILDKITE_COMMIT" \
-          --tag "$$ECR_REGISTRY/$$ECR_REPO:master" \
-          --build-arg GIT_SHA="$$BUILDKITE_COMMIT" \
-          --build-arg SENTRY_ORG="$$SENTRY_ORG" \
-          --build-arg SENTRY_PROJECT="$$SENTRY_PROJECT" \
+        buildctl-daemonless.sh build --progress=plain \
+          --frontend dockerfile.v0 \
+          --local context=. \
+          --local dockerfile=. \
+          --opt platform="$$IMAGE_PLATFORM" \
+          --opt build-arg:GIT_SHA="$$BUILDKITE_COMMIT" \
+          --opt build-arg:SENTRY_ORG="$$SENTRY_ORG" \
+          --opt build-arg:SENTRY_PROJECT="$$SENTRY_PROJECT" \
           $$SENTRY_SECRET_ARG \
-          --cache-from "type=registry,ref=$$ECR_REGISTRY/$$ECR_REPO:buildcache" \
-          --cache-to "type=registry,ref=$$ECR_REGISTRY/$$ECR_REPO:buildcache,mode=max" \
-          --push \
-          .
-    plugins:
-      - cultureamp/aws-assume-role#v0.1.0:
-          role: "$DEPLOY_ROLE_ARN"
+          --import-cache "type=registry,ref=$$ECR_REGISTRY/$$ECR_REPO:buildcache" \
+          --export-cache "type=registry,ref=$$ECR_REGISTRY/$$ECR_REPO:buildcache,mode=max,image-manifest=true,oci-mediatypes=true" \
+          --output "type=image,\"name=$$ECR_REGISTRY/$$ECR_REPO:$$BUILDKITE_COMMIT,$$ECR_REGISTRY/$$ECR_REPO:master\",push=true"
     timeout_in_minutes: 20
     retry:
       automatic:
@@ -106,46 +110,46 @@ steps:
           limit: 2
         - exit_status: 255 # Spot termination
           limit: 2
+        - exit_status: -1 # Controller ended the job before a container exited
+          signal_reason: stack_error
+          limit: 2
+        - exit_status: -7 # Container stopped heartbeating before exit (usually OOM)
+          signal_reason: none
+          limit: 2
 
   - wait
 
   # ── Rollout to target cluster ──────────────────────────────────────────────
+  # The `pulumi` job type runs with a role that can assume the deployer role.
+  # Only the kubectl commands get the deployer credentials. The deployer role
+  # is in the tooling account, which owns the target cluster.
   - label: ":kubernetes: Conduit deployment"
     key: deploy
     depends_on: build
-    agents:
-      queue: "$DEPLOY_QUEUE"
+    plugins:
+      - kubernetes:
+          metadata:
+            annotations:
+              dovetail-bk-step-type: pulumi
     command:
       - 'echo "--- :kubernetes: Installing kubectl"'
       - curl -sLO "https://dl.k8s.io/release/$$(curl -s https://dl.k8s.io/release/stable.txt)/bin/linux/arm64/kubectl" && chmod +x kubectl && mv kubectl /usr/local/bin/
+      - 'echo "--- :key: Assuming the deployer role"'
+      - |
+        CREDS=$$(aws sts assume-role \
+          --role-arn "$$DEPLOY_ROLE_ARN" \
+          --role-session-name "buildkite-$$BUILDKITE_JOB_ID" \
+          --duration-seconds 3600 \
+          --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+          --output text)
+        set -- $$CREDS
+        export AWS_ACCESS_KEY_ID="$$1" AWS_SECRET_ACCESS_KEY="$$2" AWS_SESSION_TOKEN="$$3"
       - 'echo "--- :key: Updating kubeconfig for EKS"'
       - aws eks update-kubeconfig --region "$$AWS_REGION" --name "$$EKS_CLUSTER"
       - 'echo "--- :kubernetes: Rollout deployment"'
       - kubectl rollout restart deployment "$$K8S_DEPLOYMENT" --namespace "$$K8S_NAMESPACE"
       - 'echo "+++ :kubernetes: Wait for successful rollout"'
       - kubectl rollout status deployment "$$K8S_DEPLOYMENT" --namespace "$$K8S_NAMESPACE" --timeout=5m
-    plugins:
-      - cultureamp/aws-assume-role#v0.1.0:
-          role: "$DEPLOY_ROLE_ARN"
-      - docker#v5.12.0:
-          platform: linux/arm64
-          propagate-environment: true
-          image: "$CI_BASE_IMAGE"
-          shell:
-            - /bin/sh
-            - -ex
-            - -c
-          workdir: /app
-          mount-buildkite-agent: true
-          environment:
-            - AWS_ACCESS_KEY_ID
-            - AWS_SECRET_ACCESS_KEY
-            - AWS_SESSION_TOKEN
-            - AWS_REGION
-            - EKS_CLUSTER
-            - K8S_NAMESPACE
-            - K8S_DEPLOYMENT
-          pull-retries: 2
     timeout_in_minutes: 10
     retry:
       automatic:
@@ -154,4 +158,7 @@ steps:
         - exit_status: 129
           limit: 2
         - exit_status: 255
+          limit: 2
+        - exit_status: -1 # Controller ended the job before a container exited
+          signal_reason: stack_error
           limit: 2
