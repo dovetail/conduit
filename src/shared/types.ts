@@ -88,7 +88,37 @@ export interface Group {
   updatedAt: number
 }
 
-export type ShareableEntityType = 'agent' | 'publishTarget' | 'repository' | 'globalMcpServer'
+export type ShareableEntityType = 'agent' | 'publishTarget' | 'repository' | 'globalMcpServer' | 'skill'
+
+/**
+ * A reusable instruction bundle. A run materializes each attached skill as
+ * `.claude/skills/<slug>/SKILL.md` (or the runner's equivalent) in its workspace.
+ */
+interface SkillBase {
+  /** `builtin:<slug>` for shipped skills, a UUID for custom skills. */
+  id: string
+  /** Directory name the skill materializes under. Lowercase, digits, hyphens. */
+  slug: string
+  name: string
+  description: string
+  /** Full SKILL.md text, frontmatter included. Written into the workspace verbatim. */
+  content: string
+}
+
+/** Shipped with Conduit under `skills/<slug>/SKILL.md`. Read-only, no owner. */
+export interface BuiltInSkill extends SkillBase {
+  builtIn: true
+}
+
+/** Created in Conduit and stored in the database. Owned and shareable like agents. */
+export interface CustomSkill extends SkillBase {
+  builtIn: false
+  ownerId: string
+  createdAt: number
+  updatedAt: number
+}
+
+export type Skill = BuiltInSkill | CustomSkill
 
 export interface Share {
   id: string
@@ -221,6 +251,8 @@ export interface AgentConfig {
   workingDir?: string
   /** IDs of publish targets to notify when a run completes */
   publishTargetIds?: string[]
+  /** IDs of skills (built-in `builtin:<slug>` or custom UUIDs) materialized into the workspace */
+  skillIds?: string[]
   /** ID of a managed repository to use as the workspace */
   repositoryId?: string
   /**

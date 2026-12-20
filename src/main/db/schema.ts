@@ -167,6 +167,7 @@ export const agents = pgTable('agents', {
   gistId: text('gist_id'),
   workingDir: text('working_dir'),
   publishTargetIds: text('publish_target_ids'),
+  skillIds: text('skill_ids'),
   repositoryId: text('repository_id'),
   effort: text('effort'),
   model: text('model'),
@@ -201,6 +202,17 @@ export const publishTargets = pgTable('publish_targets', {
   config: text('config').notNull().default('{}'),
   enabled: boolean('enabled').notNull().default(true),
   ownerId: text('owner_id'),
+  createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+  updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+})
+
+export const skills = pgTable('skills', {
+  id: text('id').primaryKey(),
+  slug: text('slug').notNull(),
+  name: text('name').notNull(),
+  description: text('description').notNull(),
+  content: text('content').notNull(),
+  ownerId: text('owner_id').notNull(),
   createdAt: bigint('created_at', { mode: 'number' }).notNull(),
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 })

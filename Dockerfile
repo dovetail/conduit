@@ -125,6 +125,8 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 # Compiled JS only — no TS source / tsx runtime in the image.
 COPY --from=builder /app/out ./out
+# Built-in skills (skills/<slug>/SKILL.md), read at boot by src/server/skills/builtin.ts.
+COPY --from=builder /app/skills ./skills
 
 # Same image, two roles: CONDUIT_PROCESS_MODE=server|worker (default server).
 # exec inside the script keeps node as PID 1 so SIGTERM/SIGINT reach it.

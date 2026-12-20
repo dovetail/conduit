@@ -4,6 +4,9 @@ import type { PublishTarget, Repository } from '../shared/types'
 vi.mock('../main/db/queries/access', () => ({ canAccessEntity: vi.fn() }))
 vi.mock('../main/db/queries/repositories', () => ({ getRepository: vi.fn() }))
 vi.mock('../main/db/queries/publishTargets', () => ({ getPublishTarget: vi.fn() }))
+vi.mock('./skills/builtin', () => ({
+  findBuiltInSkill: (id: string) => (id === 'builtin:publish-output' ? { id } : undefined),
+}))
 
 import { canAccessEntity } from '../main/db/queries/access'
 import { getRepository } from '../main/db/queries/repositories'
@@ -34,6 +37,37 @@ beforeEach(() => {
   vi.mocked(getPublishTarget).mockReset()
   vi.mocked(getRepository).mockImplementation(async (id) => ({ ...REPO, id }))
   vi.mocked(getPublishTarget).mockImplementation(async (id) => target(id))
+})
+
+describe('dropInaccessibleReferences (skills)', () => {
+  function grantSkills(visible: string[]): void {
+    vi.mocked(canAccessEntity).mockImplementation(async (type, id) => type === 'skill' && visible.includes(id))
+  }
+
+  it('keeps custom skills the user can access and drops the rest', async () => {
+    grantSkills(['custom-a'])
+
+    const result = await dropInaccessibleReferences({ skillIds: ['custom-hidden', 'custom-a'] }, viewer)
+
+    expect(result.skillIds).toEqual(['custom-a'])
+  })
+
+  it('keeps built-in skills without asking the sharing rules', async () => {
+    grantSkills([])
+
+    const result = await dropInaccessibleReferences({ skillIds: ['builtin:publish-output', 'builtin:gone'] }, viewer)
+
+    expect(result.skillIds).toEqual(['builtin:publish-output'])
+    expect(canAccessEntity).not.toHaveBeenCalledWith('skill', 'builtin:publish-output', expect.anything(), expect.anything())
+  })
+
+  it('clears skillIds when none remain usable', async () => {
+    grantSkills([])
+
+    const result = await dropInaccessibleReferences({ skillIds: ['custom-hidden'] }, viewer)
+
+    expect(result.skillIds).toBeUndefined()
+  })
 })
 
 describe('dropInaccessibleReferences', () => {

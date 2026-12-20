@@ -26,6 +26,7 @@ export function buildCloneInput(
     gistId: undefined,
     workingDir: agent.workingDir,
     publishTargetIds: agent.publishTargetIds ? [...agent.publishTargetIds] : undefined,
+    skillIds: agent.skillIds ? [...agent.skillIds] : undefined,
     repositoryId: agent.repositoryId,
     effort: agent.effort,
     model: agent.model,

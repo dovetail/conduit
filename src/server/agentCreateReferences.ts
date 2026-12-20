@@ -2,12 +2,12 @@ import { canAccessEntity } from '../main/db/queries/access'
 import { getPublishTarget } from '../main/db/queries/publishTargets'
 import { getRepository } from '../main/db/queries/repositories'
 import type { AgentConfig } from '../shared/types'
-import type { ReferenceViewer } from './agentReferences'
+import { canUseSkill, type ReferenceViewer } from './agentReferences'
 
-type AgentReferenceFields = Pick<AgentConfig, 'repositoryId' | 'publishTargetIds'>
+type AgentReferenceFields = Pick<AgentConfig, 'repositoryId' | 'publishTargetIds' | 'skillIds'>
 
 /**
- * Remove the repository and publish targets a new agent may not use.
+ * Remove the repository, publish targets, and skills a new agent may not use.
  *
  * Runs load these by id and never check who can see them, so an id the creator
  * cannot access would give them a repository or target they could not attach
@@ -27,12 +27,13 @@ export async function dropInaccessibleReferences<T extends AgentReferenceFields>
   input: T,
   viewer: ReferenceViewer
 ): Promise<T> {
-  const { repositoryId, publishTargetIds } = input
-  if (!repositoryId && !publishTargetIds?.length) return input
+  const { repositoryId, publishTargetIds, skillIds } = input
+  if (!repositoryId && !publishTargetIds?.length && !skillIds?.length) return input
 
-  const [repositoryUsable, targetUsable] = await Promise.all([
+  const [repositoryUsable, targetUsable, skillUsable] = await Promise.all([
     repositoryId ? isUsable('repository', repositoryId, viewer) : undefined,
     Promise.all((publishTargetIds ?? []).map((id) => isUsable('publishTarget', id, viewer))),
+    Promise.all((skillIds ?? []).map((id) => canUseSkill(id, viewer))),
   ])
 
   let targets = publishTargetIds
@@ -40,7 +41,17 @@ export async function dropInaccessibleReferences<T extends AgentReferenceFields>
     const kept = publishTargetIds.filter((_, i) => targetUsable[i])
     targets = kept.length > 0 ? kept : undefined
   }
-  return { ...input, repositoryId: repositoryUsable ? repositoryId : undefined, publishTargetIds: targets }
+  let skills = skillIds
+  if (skillIds?.length) {
+    const kept = skillIds.filter((_, i) => skillUsable[i])
+    skills = kept.length > 0 ? kept : undefined
+  }
+  return {
+    ...input,
+    repositoryId: repositoryUsable ? repositoryId : undefined,
+    publishTargetIds: targets,
+    skillIds: skills,
+  }
 }
 
 async function isUsable(

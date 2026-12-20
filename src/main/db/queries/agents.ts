@@ -3,6 +3,7 @@ import { getDb } from '../index'
 import { agents } from '../schema'
 import { getVisibleEntityIds } from './access'
 import { findAgentMcpKeyConflictWithGlobals } from './globalMcps'
+import { getSkill } from './skills'
 import type { AgentConfig, McpServersConfig } from '../../../shared/types'
 
 /** Reject agent MCP server keys that collide with an existing global MCP. */
@@ -13,6 +14,19 @@ async function assertNoGlobalMcpKeyConflict(mcpConfig: McpServersConfig | undefi
       `This agent has an MCP named "${conflict}" that conflicts with a global MCP of the same name. ` +
         'MCP names must be unique across global and agent scopes.'
     )
+  }
+}
+
+/**
+ * Reject skill ids that name no skill. This checks existence only. Whether the
+ * caller may see a custom skill is checked where the caller is known.
+ */
+async function assertSkillIdsExist(skillIds: string[] | undefined): Promise<void> {
+  const ids = skillIds ?? []
+  const found = await Promise.all(ids.map((id) => getSkill(id)))
+  const missing = ids.filter((_, i) => found[i] === null)
+  if (missing.length > 0) {
+    throw new Error(`Unknown skill ids: ${missing.join(', ')}`)
   }
 }
 
@@ -28,6 +42,7 @@ function rowToAgentConfig(row: typeof agents.$inferSelect): AgentConfig {
     gistId: row.gistId ?? undefined,
     workingDir: row.workingDir ?? undefined,
     publishTargetIds: row.publishTargetIds ? JSON.parse(row.publishTargetIds) as string[] : undefined,
+    skillIds: row.skillIds ? JSON.parse(row.skillIds) as string[] : undefined,
     repositoryId: row.repositoryId ?? undefined,
     effort: (row.effort ?? undefined) as AgentConfig['effort'],
     model: row.model ?? undefined,
@@ -68,6 +83,7 @@ export async function createAgent(
   const id = crypto.randomUUID()
 
   await assertNoGlobalMcpKeyConflict(data.mcpConfig)
+  await assertSkillIdsExist(data.skillIds)
 
   await getDb().insert(agents).values({
     id,
@@ -80,6 +96,7 @@ export async function createAgent(
     gistId: data.gistId ?? null,
     workingDir: data.workingDir ?? null,
     publishTargetIds: data.publishTargetIds ? JSON.stringify(data.publishTargetIds) : null,
+    skillIds: data.skillIds ? JSON.stringify(data.skillIds) : null,
     repositoryId: data.repositoryId ?? null,
     effort: data.effort ?? null,
     model: data.model ?? null,
@@ -108,6 +125,7 @@ export async function updateAgent(
   }
 
   if (data.mcpConfig !== undefined) await assertNoGlobalMcpKeyConflict(data.mcpConfig)
+  if (data.skillIds !== undefined) await assertSkillIdsExist(data.skillIds)
 
   if (data.name !== undefined) updateValues.name = data.name
   if ('description' in data) updateValues.description = data.description ?? null
@@ -118,6 +136,7 @@ export async function updateAgent(
   if ('gistId' in data) updateValues.gistId = data.gistId ?? null
   if ('workingDir' in data) updateValues.workingDir = data.workingDir ?? null
   if ('publishTargetIds' in data) updateValues.publishTargetIds = data.publishTargetIds ? JSON.stringify(data.publishTargetIds) : null
+  if ('skillIds' in data) updateValues.skillIds = data.skillIds ? JSON.stringify(data.skillIds) : null
   if ('repositoryId' in data) updateValues.repositoryId = data.repositoryId ?? null
   if ('effort' in data) updateValues.effort = data.effort ?? null
   if ('model' in data) updateValues.model = data.model ?? null
