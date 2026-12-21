@@ -68,15 +68,17 @@ export function resolveRunPublishMessage(stdout: string): string | null {
 
   // Pair markers in order: whatever marker follows an opener closes it, so a
   // repeated opener used as a closer can't start a block of trailing narration.
+  // The exception is a repeated opener that a real closer follows: that one
+  // starts a block, and the block before it was left unclosed.
   const blocks: string[] = []
   let openEnd: number | null = null
-  for (const marker of markers) {
+  for (const [i, marker] of markers.entries()) {
     if (openEnd === null) {
       if (marker.kind === 'open') openEnd = marker.end
       continue
     }
     blocks.push(stdout.slice(openEnd, marker.index))
-    openEnd = null
+    openEnd = marker.kind === 'open' && markers[i + 1]?.kind === 'close' ? marker.end : null
   }
   if (openEnd !== null) blocks.push(stdout.slice(openEnd))
 
