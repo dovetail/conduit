@@ -357,11 +357,29 @@ function flattenMarkdownTables(text: string): string {
   return out.join('\n')
 }
 
+/** Link targets that Slack treats as broadcast mentions when wrapped in `<>`. */
+const BROADCAST_LINK_TARGETS = new Set(['!channel', '!everyone', '!here', '@channel', '@everyone', '@here'])
+
 /** Exported for unit tests. */
 export function markdownToSlackMrkdwn(text: string): string {
   const { text: stashed, slots } = stashSlackCode(text)
   let result = escapeSlackEntities(flattenMarkdownTables(stashed))
-  result = result.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<$2|$1>')
+  // A markdown link whose target is a Slack user ID is a mention, not a URL
+  // link. Slack's documented mention syntax is the bare `<@U…>` with no
+  // `|label` suffix, and Slack renders the ID as the user's display name —
+  // so drop the label the generic link rewrite below would otherwise add.
+  // Only `U`/`W` user IDs qualify.
+  result = result.replace(/\[([^\]]*)\]\(@([UW][A-Z0-9]+)\)/g, '<@$2>')
+  result = result.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, label: string, target: string) =>
+    // `!channel` / `@here` and similar targets would become broadcast
+    // mentions once wrapped in `<>`, so keep those as plain text.
+    BROADCAST_LINK_TARGETS.has(target) ? `${label} (${target})` : `<${target}|${label}>`
+  )
+  // A bare `<@U…>` in the source was escaped above; restore the one form
+  // Slack parses as a mention (dropping any `|label`). This runs before
+  // code slots are restored, so a mention quoted inside backticks — already
+  // sitting in a slot — stays literal.
+  result = result.replace(/&lt;@([UW][A-Z0-9]+)(?:\|.*?)?&gt;/g, '<@$1>')
   result = result.replace(/\*\*([^*]+)\*\*/g, '*$1*')
   result = normalizeSlackHeadings(result)
   result = normalizeSlackLists(result)
