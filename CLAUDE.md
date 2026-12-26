@@ -75,7 +75,8 @@ type because servers close the socket on a type they do not know.
 a per-run delivery sequence. Server→worker `run:assign` (RunSpec plus
 `reconnectTimeoutMs`), `run:ack` (highest contiguous sequence durably applied),
 `run:resume` (replay from the durable cursor), `run:reject`, `run:cancel`,
-`run:credentials` (a freshly minted GitHub App token every 45 minutes; the
+`run:credentials` (a freshly minted GitHub App token every 15 minutes, and at once when a run is
+  adopted after a server restart; the
 worker re-points the checkout's tokenized `origin` and the `gh` wrapper it puts
 on PATH, since installation tokens expire after an hour — older workers ignore it),
 `run:mcpAuth` (renewed MCP OAuth bearers keyed by server key; see MCP OAuth
@@ -175,7 +176,11 @@ orphans immediately. Remote/eks/fargate runs with a recorded `workerId` stay
 `running` until a matching worker reconnects or the reconnect window elapses.
 Unadopted remotes fail with
 `Run did not finish — remote worker did not reconnect within <ms>ms after the Conduit server restarted.`
-(not the in-process detach reason). Recovery assumes the existing database and
+(not the in-process detach reason). Runs failed this way record `lastLine` and
+duration, broadcast, and publish the failure notice once (`failOrphanedRun`).
+An adopted run's GitHub App token and MCP bearers are renewed at once and then on
+the usual intervals, from the sources saved at launch in `runs.credential_sources`
+(no secrets; runs without it are not refreshed). Recovery assumes the existing database and
 `CONDUIT_DATA_DIR` run-log storage survive the web-server process — the same
 durability already required for run history. Discarding both stores is outside
 this guarantee.
@@ -190,6 +195,7 @@ this guarantee.
 | `CONDUIT_WORKER_CONNECT_TIMEOUT_MS` | `assignTo` wait for a named worker to dial in (default 600000) |
 | `CONDUIT_WORKER_RECONNECT_TIMEOUT_MS` | Delivery/reconnect window in ms (default 300000, clamped to 2147483647). Resolved once on the server and sent on every `run:assign`; tests inject short values. |
 | `CONDUIT_RUN_LOG_MAX_BYTES` | Per-run log cap in bytes (default 524288000, `0` disables). Applies to local writes and durable remote appends alike. |
+| `CONDUIT_RUN_OVERDUE_MS` | Age at which a run blocking a trigger is reported as an error (default 21600000 / 6h). |
 
 **Worker env**: `CONDUIT_SERVER_URL` (`ws(s)://<host>/ws/worker`),
 `CONDUIT_WORKER_TOKEN`, `CONDUIT_WORKER_ID` (default `<hostname>-<pid>`).
@@ -262,7 +268,11 @@ per-run configs post-run plus a startup sweep (6h grace). Runs record
 - `src/main/utils/mcpConfigFile.ts` — `writeMcpConfigContent`/`deleteMcpConfig` (DB-free, worker-safe)
 
 **Conventions**: the one-live-run-per-agent rule is DB-backed
-(`getRunningRunForAgent`) so it holds across factories/pods; factories roll back
+(`getRunningRunForAgent`) so it holds across factories/pods, with an in-process claim
+closing the gap before the run record exists. A refused start throws `AgentBusyError`
+(`src/server/agentBusy.ts`): a trigger that meets a live run is logged as a skip, but it
+is reported as an error when nothing in the process owns the running row or the run is
+older than `CONDUIT_RUN_OVERDUE_MS`. Factories roll back
 any workspace/config they created when `startRun` throws; `fixedDir` workspaces
 are local-only.
 
@@ -299,7 +309,7 @@ cost. Types live in `src/shared/types.ts` (`RunUsage`); parsing/formatting in
 - Stopped/failed runs report session time; usage only if the CLI got far enough to
   emit a `result` event.
 
-## Transient Provider Retry
+## Retry of Triggered Runs
 
 A triggered run (cron/webhook/slack — not manual) that fails within 15 minutes with a
 transient model-provider error (`failureKind: provider_unavailable`, e.g. cursor-agent's
@@ -309,8 +319,16 @@ the server instead of announcing a failure: up to 2 retries after 5 and 15 minut
 notice; the final attempt publishes as normal. Runs that lasted longer are not retried
 (they may already have pushed branches or opened PRs). Retries ride on
 `TriggerContext.retry`; the timer is in-memory, so a restart during the backoff leaves
-the original failure on record. Code: `src/server/runRetry.ts`, `scheduleRunRetry` in
-`src/server/runner.ts`.
+the original failure on record. A graceful shutdown, or a retry that cannot start,
+publishes the failure it was holding back. Code: `src/server/runRetry.ts`,
+`scheduleRunRetry` in `src/server/runner.ts`.
+
+**Worker never started** — the same retries cover a triggered run that failed before its
+CLI ran (`src/server/runStartFailure.ts`). Only `eks`/`fargate` qualify, because their
+compute is torn down before the failure is reported. A boolean `retryable` on the
+factory's error decides; otherwise a refused launch (an error with a `cause`) is retried
+only if AWS/Kubernetes marked it temporary. Preparation failures, broken repo
+credentials or sync, and runs that produced output are never retried.
 
 **Cursor session resume (long runs)** — the run-level retry above deliberately skips runs
 past 15 minutes, but cursor-agent also loses its HTTP/2 stream to the Cursor API late
