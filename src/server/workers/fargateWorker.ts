@@ -540,32 +540,58 @@ export class FargateWorkerFactory implements WorkerFactory {
     runId: string
   ): Promise<WorkerHandle> {
     let settled = false
+    let wakeWatch: (() => void) | undefined
     const assign = this.controlPlane
       .assignTo(workerId, spec, sink, this.config.connectTimeoutMs)
       .finally(() => {
         settled = true
+        wakeWatch?.()
       })
     // Race losers must not become unhandled rejections when the watcher wins
     // and cancelAssignTo rejects this promise.
     void assign.catch(() => {})
 
+    const runningPollMs = this.config.taskPollIntervalMs ?? TASK_POLL_INTERVAL_MS
     const watch = (async () => {
       let delay = WATCH_INITIAL_DELAY_MS
+      let taskRunning = false
+      let consecutiveFailures = 0
+      let errorReported = false
       while (!settled) {
-        await sleep(delay)
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            wakeWatch = undefined
+            resolve()
+          }, delay)
+          timer.unref()
+          wakeWatch = () => {
+            clearTimeout(timer)
+            wakeWatch = undefined
+            resolve()
+          }
+        })
         if (settled) break
         let task: Task | undefined
         try {
           task = await this.describeTask(taskArn)
         } catch (err) {
           if (settled) break
-          console.error(`[workers/fargate] DescribeTasks failed for ${taskArn} (run ${runId}):`, err)
-          reporter.captureException(err, {
-            tags: { component: 'workers/fargate', op: 'watchTask', runId },
-          })
-          delay = Math.min(delay * 2, BACKOFF_CAP_MS)
+          consecutiveFailures += 1
+          if (consecutiveFailures >= TASK_POLL_REPORT_AFTER && !errorReported) {
+            errorReported = true
+            console.error(
+              `[workers/fargate] DescribeTasks failed ${consecutiveFailures} times for ${taskArn} (run ${runId}):`,
+              err
+            )
+            reporter.captureException(err, {
+              tags: { component: 'workers/fargate', op: 'watchTask', runId },
+              extra: { consecutiveFailures },
+            })
+          }
+          delay = taskRunning ? runningPollMs : Math.min(delay * 2, BACKOFF_CAP_MS)
           continue
         }
+        consecutiveFailures = 0
         if (settled) break
         if (task?.lastStatus === 'STOPPED') {
           const reason = task.stoppedReason?.trim() || 'STOPPED'
@@ -575,7 +601,13 @@ export class FargateWorkerFactory implements WorkerFactory {
               (detail ? ` (${detail})` : '')
           )
         }
-        delay = Math.min(delay * 2, BACKOFF_CAP_MS)
+        if (task?.lastStatus === 'RUNNING') {
+          taskRunning = true
+          delay = runningPollMs
+        } else {
+          taskRunning = false
+          delay = Math.min(delay * 2, BACKOFF_CAP_MS)
+        }
       }
       return new Promise<WorkerHandle>(() => {})
     })()

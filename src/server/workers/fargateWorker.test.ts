@@ -1292,6 +1292,98 @@ describe('FargateWorkerFactory', () => {
     expect(cp.cancelAssignTo).not.toHaveBeenCalled()
   })
 
+  it('slows DescribeTasks polling to the running poll interval once the task is RUNNING', async () => {
+    vi.useFakeTimers()
+    try {
+      const statuses = ['PENDING', 'RUNNING', 'RUNNING', 'RUNNING']
+      let idx = 0
+      const original = ecs.send.bind(ecs)
+      ecs.send = async (command) => {
+        if (command.constructor.name === 'DescribeTasksCommand') {
+          ecs.calls.push({ name: 'DescribeTasksCommand', input: (command.input ?? {}) as Record<string, unknown> })
+          const lastStatus = statuses[Math.min(idx++, statuses.length - 1)]
+          return { tasks: [{ taskArn: TASK_ARN, lastStatus }] }
+        }
+        return original(command)
+      }
+      let resolveAssign!: (h: WorkerHandle) => void
+      cp.assignTo.mockImplementation(() => new Promise((r) => { resolveAssign = r }))
+
+      const startP = factory.startRun(SPEC, sink)
+      // 25ms (PENDING) + 50ms (RUNNING)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(ecs.of('DescribeTasksCommand')).toHaveLength(2)
+
+      // Once RUNNING, 10s passes without polling every 2s.
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(ecs.of('DescribeTasksCommand')).toHaveLength(2)
+
+      // At 15s (TASK_POLL_INTERVAL_MS), one more poll fires.
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(ecs.of('DescribeTasksCommand')).toHaveLength(3)
+
+      resolveAssign({
+        runId: SPEC.runId,
+        ephemeral: false,
+        workerId: 'fargate-run-1',
+        cancel: vi.fn(async () => {}),
+      })
+      await startP
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports watchTask DescribeTasks errors only once after consecutive failures', async () => {
+    vi.useFakeTimers()
+    vi.mocked(reporter.captureException).mockClear()
+    try {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      let mode: 'fail' | 'ok' = 'fail'
+      const original = ecs.send.bind(ecs)
+      ecs.send = async (command) => {
+        if (command.constructor.name === 'DescribeTasksCommand') {
+          ecs.calls.push({ name: 'DescribeTasksCommand', input: (command.input ?? {}) as Record<string, unknown> })
+          if (mode === 'fail') throw new Error('ThrottlingException')
+          return { tasks: [{ taskArn: TASK_ARN, lastStatus: 'PENDING' }] }
+        }
+        return original(command)
+      }
+      let resolveAssign!: (h: WorkerHandle) => void
+      cp.assignTo.mockImplementation(() => new Promise((r) => { resolveAssign = r }))
+
+      const startP = factory.startRun(SPEC, sink)
+      // Two failures (25ms + 50ms): transient, not yet reported.
+      await vi.advanceTimersByTimeAsync(80)
+      expect(ecs.of('DescribeTasksCommand')).toHaveLength(2)
+      expect(reporter.captureException).not.toHaveBeenCalled()
+
+      // One success resets the streak (100ms).
+      mode = 'ok'
+      await vi.advanceTimersByTimeAsync(100)
+      expect(ecs.of('DescribeTasksCommand')).toHaveLength(3)
+      expect(reporter.captureException).not.toHaveBeenCalled()
+
+      // Now fail 5 times in a row (200 + 400 + 800 + 1600 + 2000 = 5000ms):
+      // reported once on the 3rd consecutive failure, not again on 4th/5th.
+      mode = 'fail'
+      await vi.advanceTimersByTimeAsync(5_100)
+      expect(ecs.of('DescribeTasksCommand').length).toBeGreaterThanOrEqual(8)
+      expect(reporter.captureException).toHaveBeenCalledTimes(1)
+
+      resolveAssign({
+        runId: SPEC.runId,
+        ephemeral: false,
+        workerId: 'fargate-run-1',
+        cancel: vi.fn(async () => {}),
+      })
+      await startP
+      errSpy.mockRestore()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('StopTask on cancel and verifies STOPPED via DescribeTasks', async () => {
     const handle = await factory.startRun(SPEC, sink)
     await handle.cancel()
