@@ -123,6 +123,7 @@ describe('reconcileOrphanedRuns', () => {
     updateRunIfRunning.mockClear()
     publishRunResult.mockClear()
     captureMessage.mockClear()
+    captureException.mockClear()
     getAgent.mockClear()
     broadcasts.length = 0
     vi.useFakeTimers()
@@ -413,6 +414,68 @@ describe('reconcileOrphanedRuns', () => {
 
     await vi.advanceTimersByTimeAsync(RECONNECT_MS * 4)
     expect(failedUpdatesFor(run.id)).toHaveLength(1)
+  })
+
+  it('refuses adoption while expiry is committing so a run is not both adopted and failed', async () => {
+    const run = addRun({ id: 'expiring-race', workerKind: 'remote', workerId: 'worker-1' })
+    await reconcile()
+
+    let releaseWrite!: () => void
+    const writeHeld = new Promise<void>((resolve) => {
+      releaseWrite = resolve
+    })
+    updateRunIfRunning.mockImplementationOnce(async (id, data) => {
+      await writeHeld
+      const cur = runs.get(id)
+      if (!cur || cur.status !== 'running') return null
+      return updateRun(id, data)
+    })
+
+    // Fire the expiry timer so expireUnadopted enters 'expiring' and blocks on DB write.
+    const advanceP = vi.advanceTimersByTimeAsync(RECONNECT_MS)
+    await vi.waitFor(() => expect(updateRunIfRunning).toHaveBeenCalledTimes(1))
+
+    // A worker reconnecting at this instant must be refused rather than adopted.
+    const result = await recoverRemoteRun(run.id, 'worker-1', (ch, p) => broadcasts.push([ch, p]))
+    expect(result).toBeUndefined()
+    expect(getActiveRunIds().has(run.id)).toBe(false)
+
+    releaseWrite()
+    await advanceP
+
+    await vi.waitFor(() => expect(publishRunResult).toHaveBeenCalledOnce())
+    expect(runs.get(run.id)?.status).toBe('failed')
+  })
+
+  it('remains adoptable later if the in-flight expiry write fails', async () => {
+    const run = addRun({ id: 'expiring-db-fail', workerKind: 'remote', workerId: 'worker-1' })
+    await reconcile()
+
+    let rejectWrite!: (err: Error) => void
+    const writeHeld = new Promise<ExecutionRun | null>((_resolve, reject) => {
+      rejectWrite = reject
+    })
+    updateRunIfRunning.mockImplementationOnce(() => writeHeld)
+
+    const advanceP = vi.advanceTimersByTimeAsync(RECONNECT_MS)
+    await vi.waitFor(() => expect(updateRunIfRunning).toHaveBeenCalledTimes(1))
+
+    // Refused while the expiry write is in flight.
+    expect(await recoverRemoteRun(run.id, 'worker-1', (ch, p) => broadcasts.push([ch, p]))).toBeUndefined()
+
+    rejectWrite(new Error('database is unavailable'))
+    await advanceP
+    await vi.waitFor(() => expect(captureException).toHaveBeenCalled())
+    expect(runs.get(run.id)?.status).toBe('running')
+
+    // Once the expiry write fails, a subsequent reconnect can adopt the run.
+    const binding = await recoverRemoteRun(run.id, 'worker-1', (ch, p) => broadcasts.push([ch, p]))
+    expect(binding && 'sink' in binding).toBe(true)
+    if (binding && 'onAdopted' in binding) binding.onAdopted?.()
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(runs.get(run.id)?.status).toBe('running')
+    expect(publishRunResult).not.toHaveBeenCalled()
   })
 })
 

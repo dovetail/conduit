@@ -52,6 +52,7 @@ type ExpiryClaim = 'pending' | 'adopting' | 'adopted' | 'expiring'
 interface PendingExpiry {
   timer: NodeJS.Timeout | undefined
   claim: ExpiryClaim
+  adoptingCount: number
   expiredWhileAdopting: boolean
   run: ExecutionRun
   reconnectTimeoutMs: number
@@ -99,11 +100,13 @@ function clearExpiry(runId: string): void {
   pendingExpiry.delete(runId)
 }
 
-function beginAdoption(runId: string): void {
+function beginAdoption(runId: string): boolean {
   const pending = pendingExpiry.get(runId)
-  if (!pending) return
-  if (pending.claim === 'adopted' || pending.claim === 'expiring') return
+  if (!pending) return true
+  if (pending.claim === 'adopted' || pending.claim === 'expiring') return false
   pending.claim = 'adopting'
+  pending.adoptingCount += 1
+  return true
 }
 
 /** Live recovery stays `adopting` until onAdopted/onAbandoned. */
@@ -111,6 +114,8 @@ function abandonAdoption(runId: string): void {
   const pending = pendingExpiry.get(runId)
   if (!pending) return
   if (pending.claim === 'adopted' || pending.claim === 'expiring') return
+  pending.adoptingCount = Math.max(0, pending.adoptingCount - 1)
+  if (pending.adoptingCount > 0) return
   pending.claim = 'pending'
   if (!pending.expiredWhileAdopting) return
   void expireUnadopted(pending)
@@ -151,6 +156,7 @@ async function expireUnadopted(pending: PendingExpiry): Promise<void> {
   }
   if (pending.claim === 'adopted' || pending.claim === 'expiring') return
   pending.claim = 'expiring'
+  pending.adoptingCount = 0
 
   try {
     const current = await getRun(run.id)
@@ -171,6 +177,7 @@ async function expireUnadopted(pending: PendingExpiry): Promise<void> {
     reporter.captureException(err, { tags: { component: 'server', op: 'orphanReconcile', runId: run.id } })
     if (pendingExpiry.get(run.id) !== pending) return
     pending.claim = 'pending'
+    pending.expiredWhileAdopting = false
     armExpiry(pending, EXPIRY_RETRY_MS)
   }
 }
@@ -274,7 +281,7 @@ export async function recoverRemoteRun(
   workerId: string,
   broadcast: BroadcastFn
 ): Promise<RecoverRunResult> {
-  beginAdoption(runId)
+  if (!beginAdoption(runId)) return undefined
   try {
     const run = await getRun(runId)
     const kinds = recoverableKindSet()
@@ -296,7 +303,8 @@ export async function recoverRemoteRun(
 
     const binding = await bindRecoveredRun(run, broadcast)
     const latest = await getRun(runId)
-    if (!latest || latest.status !== 'running') {
+    const pending = pendingExpiry.get(runId)
+    if (!latest || latest.status !== 'running' || (pending && (pending.claim === 'expiring' || pending.claim === 'adopted'))) {
       binding.onAbandoned?.()
       return undefined
     }
@@ -354,6 +362,7 @@ export async function reconcileOrphanedRuns(
     const entry: PendingExpiry = {
       timer: undefined,
       claim: 'pending',
+      adoptingCount: 0,
       expiredWhileAdopting: false,
       run,
       reconnectTimeoutMs: opts.reconnectTimeoutMs,
