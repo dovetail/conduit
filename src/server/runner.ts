@@ -514,17 +514,28 @@ export function createRunOrchestration(opts: {
     },
   })
 
-  let finalized = false
+  interface PendingOutcome {
+    status: 'completed' | 'failed' | 'stopped'
+    exitCode: number | null | undefined
+    startFailure?: { retryable: boolean }
+    endedAt: number
+    lastLine: string | undefined
+    usage: RunUsage | undefined
+  }
+  let durable = false
+  let aborted = false
+  let outcome: PendingOutcome | undefined
+  let finalizeInFlight: Promise<void> | null = null
   /** The run has left this process: its terminal status is saved, or it was aborted. */
   let closed = false
   let workerProducedOutput = false
-  let endedAt: number | undefined
   let finalizeRetryTimer: NodeJS.Timeout | undefined
   let finalizeRetryDelayMs = FINALIZE_RETRY_INITIAL_MS
   const finalizers: Array<() => void> = []
   const close = (): void => {
     closed = true
     clearTimeout(finalizeRetryTimer)
+    finalizeRetryTimer = undefined
     for (const cb of finalizers.splice(0)) cb()
   }
   let workspacePath: string | undefined = run.workspacePath
@@ -534,120 +545,140 @@ export function createRunOrchestration(opts: {
   /**
    * Terminal handling, ordered around the one durable step.
    *
-   * The status write comes first and is the commit point. If it throws, nothing
-   * observable has happened: the run stays retryable (workspace intact, log
-   * stream open, still in the active set) and the error propagates so a
-   * sequenced control-plane frame is left spooled for replay rather than
-   * acknowledged. Cleanup, the log-stream close, and the finalized hook only
-   * run once the status is durable. A publish failure after that point is
+   * The status write comes first and is the commit point. Concurrent callers
+   * share the in-flight attempt so none of them sees success before the write
+   * commits, and the first received terminal result (including a user stop that
+   * arrived first) is locked across retries so a later synthesized failure
+   * cannot replace it. Cleanup, the log-stream close, and the finalized hook
+   * only run once the status is durable. A publish failure after that point is
    * reported but not rethrown — terminal state must not be applied twice.
    *
    * Only a sequenced exit is replayed by its sender. A lost lease, a failed
    * start, or a local exit is reported once, so an unsaved status is also
    * retried here; otherwise the run would block its agent until a restart.
    */
-  async function finalizeRun(
+  function finalizeRun(
     status: 'completed' | 'failed' | 'stopped',
     exitCode: number | null | undefined,
     startFailure?: { retryable: boolean }
   ): Promise<void> {
-    if (finalized) return
-    finalized = true
+    if (finalizeInFlight) return finalizeInFlight
+    if (durable || aborted) return Promise.resolve()
+
+    outcome ??= {
+      status,
+      exitCode,
+      startFailure,
+      endedAt: Date.now(),
+      lastLine: lastLine || undefined,
+      usage,
+    }
     clearTimeout(finalizeRetryTimer)
+    finalizeRetryTimer = undefined
 
-    endedAt ??= Date.now()
-    const durationMs = endedAt - run.startedAt
+    const target = outcome
+    const durationMs = target.endedAt - run.startedAt
 
-    let finalRun: ExecutionRun | null
-    try {
-      finalRun = await updateRunIfRunning(runId, {
-        status,
-        endedAt,
-        durationMs,
-        exitCode: exitCode ?? undefined,
-        lastLine: lastLine || undefined,
-        usage,
-      })
-    } catch (err) {
-      finalized = false
-      finalizeRetryTimer = setTimeout(() => {
-        finalizeRun(status, exitCode, startFailure).catch(() => {})
-      }, finalizeRetryDelayMs)
-      finalizeRetryTimer.unref?.()
-      finalizeRetryDelayMs = Math.min(finalizeRetryDelayMs * 2, FINALIZE_RETRY_MAX_MS)
-      console.error(`[server/runner] Terminal update failed for run ${runId}:`, err)
-      reporter.captureException(err instanceof Error ? err : new Error(String(err)), {
-        tags: { component: 'runner', op: 'finalizeRun', runId, runner },
-      })
-      throw err
-    }
-
-    activeProcesses.delete(runId)
-    close()
-
-    // Metering summary: goes through the normal event path so it lands in the
-    // run's log, the process log (stdout), and the live broadcast as one
-    // structured event that log shippers and API clients can read.
-    if (finalRun) {
-      eventHandlers.onEvent({
-        kind: 'metering',
-        runner,
-        durationMs,
-        usage,
-        text: `[Conduit metering] ${formatRunMetering(durationMs, usage)} (${status})`,
-      })
-    }
-
-    if (eventBuffer.length > 0) {
-      const events = eventBuffer.splice(0)
-      broadcast('run:events', { runId, events })
-    }
-
-    await new Promise<void>((resolve) => {
-      logStream.end(() => resolve())
-    })
-
-    cleanupRun(runId, workspacePath, isEphemeral, worktreeClonePath)
-
-    try {
-      if (finalRun) {
-        broadcast('run:statusChange', {
-          runId,
-          status,
-          exitCode: exitCode ?? undefined,
-          endedAt,
+    const attempt = (async () => {
+      let finalRun: ExecutionRun | null
+      try {
+        finalRun = await updateRunIfRunning(runId, {
+          status: target.status,
+          endedAt: target.endedAt,
           durationMs,
-          usage,
+          exitCode: target.exitCode ?? undefined,
+          lastLine: target.lastLine,
+          usage: target.usage,
         })
-        // A transient provider failure on a triggered run is retried instead of
-        // announced: the retry's own outcome is what the channel should hear about.
-        const retryPlan =
-          status === 'failed' && !retriesStopped
-            ? planTransientRetry({
-                runId,
-                lastLine,
-                exitCode,
-                durationMs,
-                triggerContext: run.triggerContext,
-                startFailure,
-              })
-            : null
-        if (retryPlan) {
-          const mins = Math.round(retryPlan.delayMs / 60_000)
-          appendRunLog(
-            runId,
-            `${startFailure ? 'Worker did not start' : 'Model provider unavailable'} — retrying in ${mins} minute${mins === 1 ? '' : 's'} ` +
-              `(retry ${retryPlan.attempt} of ${retryPlan.maxAttempts}).`,
-            run.logPath
-          )
-          scheduleRunRetry({ ...run, ...finalRun, logPath: run.logPath }, retryPlan, broadcast, runner)
-          return
-        }
-        await publishRunOutcome({ ...finalRun, logPath: run.logPath }, runner)
+      } catch (err) {
+        finalizeInFlight = null
+        finalizeRetryTimer = setTimeout(() => {
+          finalizeRun(target.status, target.exitCode, target.startFailure).catch(() => {})
+        }, finalizeRetryDelayMs)
+        finalizeRetryTimer.unref?.()
+        finalizeRetryDelayMs = Math.min(finalizeRetryDelayMs * 2, FINALIZE_RETRY_MAX_MS)
+        console.error(`[server/runner] Terminal update failed for run ${runId}:`, err)
+        reporter.captureException(err instanceof Error ? err : new Error(String(err)), {
+          tags: { component: 'runner', op: 'finalizeRun', runId, runner },
+        })
+        throw err
       }
-    } finally {
-      notifyRunFinalized()
-    }
+
+      durable = true
+      activeProcesses.delete(runId)
+      close()
+
+      try {
+        // Metering summary: goes through the normal event path so it lands in the
+        // run's log, the process log (stdout), and the live broadcast as one
+        // structured event that log shippers and API clients can read.
+        if (finalRun) {
+          eventHandlers.onEvent({
+            kind: 'metering',
+            runner,
+            durationMs,
+            usage: target.usage,
+            text: `[Conduit metering] ${formatRunMetering(durationMs, target.usage)} (${target.status})`,
+          })
+        }
+
+        if (eventBuffer.length > 0) {
+          const events = eventBuffer.splice(0)
+          broadcast('run:events', { runId, events })
+        }
+
+        await new Promise<void>((resolve) => {
+          logStream.end(() => resolve())
+        })
+
+        cleanupRun(runId, workspacePath, isEphemeral, worktreeClonePath)
+
+        try {
+          if (finalRun) {
+            broadcast('run:statusChange', {
+              runId,
+              status: target.status,
+              exitCode: target.exitCode ?? undefined,
+              endedAt: target.endedAt,
+              durationMs,
+              usage: target.usage,
+            })
+            // A transient provider failure on a triggered run is retried instead of
+            // announced: the retry's own outcome is what the channel should hear about.
+            const retryPlan =
+              target.status === 'failed' && !retriesStopped
+                ? planTransientRetry({
+                    runId,
+                    lastLine: target.lastLine,
+                    exitCode: target.exitCode,
+                    durationMs,
+                    triggerContext: run.triggerContext,
+                    startFailure: target.startFailure,
+                  })
+                : null
+            if (retryPlan) {
+              const mins = Math.round(retryPlan.delayMs / 60_000)
+              appendRunLog(
+                runId,
+                `${target.startFailure ? 'Worker did not start' : 'Model provider unavailable'} — retrying in ${mins} minute${mins === 1 ? '' : 's'} ` +
+                  `(retry ${retryPlan.attempt} of ${retryPlan.maxAttempts}).`,
+                run.logPath
+              )
+              scheduleRunRetry({ ...run, ...finalRun, logPath: run.logPath }, retryPlan, broadcast, runner)
+              return
+            }
+            await publishRunOutcome({ ...finalRun, logPath: run.logPath }, runner)
+          }
+        } finally {
+          notifyRunFinalized()
+        }
+      } finally {
+        finalizeInFlight = null
+      }
+    })()
+
+    finalizeInFlight = attempt
+    return attempt
   }
 
   /** Anything but Conduit's own notices came from the CLI, so the CLI ran. */
@@ -675,7 +706,7 @@ export function createRunOrchestration(opts: {
       })
     },
     onExit: (status, exitCode) => {
-      if (status === 'failed' && !finalized && !isDerivedWorkerControlFailure(lastLine)) {
+      if (status === 'failed' && !outcome && !aborted && !isDerivedWorkerControlFailure(lastLine)) {
         const report = buildRunFailureReport({ runId, runner, exitCode, lastLine })
         reporter.captureMessage(report.message, report.level, report.ctx)
       }
@@ -715,7 +746,7 @@ export function createRunOrchestration(opts: {
       })
     },
     abort: () => {
-      finalized = true
+      aborted = true
       close()
       logStream.end()
     },

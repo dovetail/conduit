@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
   rows: new Map<string, Record<string, unknown>>(),
   /** Thrown by the next status writes, oldest first. */
   statusWriteErrors: [] as Error[],
+  /** Optional gate awaited by updateRunIfRunning before committing/throwing. */
+  statusWriteGate: null as (() => Promise<void>) | null,
   updateRun: vi.fn(),
   saveRunCredentialSources: vi.fn(),
   getRepository: vi.fn(),
@@ -33,6 +35,11 @@ vi.mock('../main/db/queries/runs', () => ({
   getRun: async (id: string) => mocks.rows.get(id) ?? null,
   updateRun: (id: string, data: Record<string, unknown>) => mocks.updateRun(id, data),
   updateRunIfRunning: async (id: string, data: Record<string, unknown>) => {
+    const gate = mocks.statusWriteGate
+    if (gate) {
+      mocks.statusWriteGate = null
+      await gate()
+    }
     const err = mocks.statusWriteErrors.shift()
     if (err) throw err
     const row = mocks.rows.get(id)
@@ -128,6 +135,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   mocks.rows.clear()
   mocks.statusWriteErrors.length = 0
+  mocks.statusWriteGate = null
   mocks.factoryKind = 'fargate'
   broadcasts.length = 0
   mocks.publishRunResult.mockResolvedValue([])
@@ -152,6 +160,7 @@ beforeEach(() => {
 afterEach(async () => {
   vi.useRealTimers()
   mocks.statusWriteErrors.length = 0
+  mocks.statusWriteGate = null
   for (const row of [...mocks.rows.values()]) {
     if (row.status === 'running') await stopRun(row.id as string)
   }
@@ -371,6 +380,122 @@ describe('a terminal status that cannot be saved', () => {
 
     await vi.waitFor(() => expect(mocks.rows.get(run.id)!.status).toBe('stopped'))
     await vi.waitFor(() => expect(handle.cancel).toHaveBeenCalledOnce())
+  })
+
+  it('makes concurrent finalizers wait for and share the in-flight commit outcome', async () => {
+    let sink!: { onExit: (status: string, code: number) => Promise<void> }
+    mocks.startRun.mockImplementationOnce(async (spec: { runId: string }, s: typeof sink) => {
+      sink = s
+      return makeHandle(spec.runId)
+    })
+    const run = await startRunServer('agent-concurrent-fail', broadcast)
+
+    let release!: () => void
+    mocks.statusWriteGate = () => new Promise<void>((resolve) => (release = resolve))
+    mocks.statusWriteErrors.push(new Error('database is unavailable'))
+
+    const first = sink.onExit('completed', 0)
+    const second = sink.onExit('completed', 0)
+
+    let secondSettled = false
+    void second.then(
+      () => { secondSettled = true },
+      () => { secondSettled = true }
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(secondSettled).toBe(false)
+
+    release()
+    await expect(first).rejects.toThrow('database is unavailable')
+    await expect(second).rejects.toThrow('database is unavailable')
+    expect(mocks.rows.get(run.id)!.status).toBe('running')
+    expect(mocks.publishRunResult).not.toHaveBeenCalled()
+
+    await sink.onExit('completed', 0)
+    expect(mocks.rows.get(run.id)).toMatchObject({ status: 'completed', exitCode: 0 })
+    expect(mocks.publishRunResult).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the first received terminal result over a concurrent stop and publishes once', async () => {
+    let sink!: { onExit: (status: string, code: number) => Promise<void> }
+    mocks.startRun.mockImplementationOnce(async (spec: { runId: string }, s: typeof sink) => {
+      sink = s
+      return makeHandle(spec.runId)
+    })
+    const run = await startRunServer('agent-exit-before-stop', broadcast)
+
+    let release!: () => void
+    mocks.statusWriteGate = () => new Promise<void>((resolve) => (release = resolve))
+
+    const exitP = sink.onExit('completed', 0)
+    const stopP = stopRun(run.id)
+
+    let stopSettled = false
+    void stopP.then(() => { stopSettled = true })
+    await new Promise((r) => setTimeout(r, 10))
+    expect(stopSettled).toBe(false)
+
+    release()
+    await Promise.all([exitP, stopP])
+    expect(mocks.rows.get(run.id)).toMatchObject({ status: 'completed', exitCode: 0 })
+    expect(mocks.publishRunResult).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a user stop that arrived first over a concurrent exit', async () => {
+    let sink!: { onExit: (status: string, code: number) => Promise<void> }
+    mocks.startRun.mockImplementationOnce(async (spec: { runId: string }, s: typeof sink) => {
+      sink = s
+      return makeHandle(spec.runId)
+    })
+    const run = await startRunServer('agent-stop-before-exit', broadcast)
+
+    let release!: () => void
+    mocks.statusWriteGate = () => new Promise<void>((resolve) => (release = resolve))
+
+    const stopP = stopRun(run.id)
+    const exitP = sink.onExit('completed', 0)
+
+    let exitSettled = false
+    void exitP.then(() => { exitSettled = true })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(exitSettled).toBe(false)
+
+    release()
+    await Promise.all([stopP, exitP])
+    expect(mocks.rows.get(run.id)).toMatchObject({ status: 'stopped' })
+    expect(mocks.publishRunResult).toHaveBeenCalledOnce()
+  })
+
+  it('does not let a later synthesized failed exit replace a pending completed retry', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let sink!: { onEvent: (e: unknown) => void; onExit: (status: string, code: number | null) => Promise<void> }
+    mocks.startRun.mockImplementationOnce(async (spec: { runId: string }, s: typeof sink) => {
+      sink = s
+      return makeHandle(spec.runId)
+    })
+    const run = await startRunServer('agent-keep-completed', broadcast)
+    sink.onEvent({ kind: 'assistant', text: 'All checks passed' })
+
+    mocks.statusWriteErrors.push(new Error('database is unavailable'))
+    await expect(sink.onExit('completed', 0)).rejects.toThrow('database is unavailable')
+
+    // Worker-control later synthesizes a failure after giving up on replay.
+    sink.onEvent({
+      kind: 'raw',
+      stream: 'system',
+      text: '[Conduit: worker w-1 terminal result could not be persisted within 300000ms — failing this run.]',
+    })
+    await sink.onExit('failed', null)
+
+    expect(mocks.rows.get(run.id)).toMatchObject({
+      status: 'completed',
+      exitCode: 0,
+      lastLine: 'All checks passed',
+    })
+    expect(mocks.publishRunResult).toHaveBeenCalledOnce()
+    expect(mocks.captureMessage).not.toHaveBeenCalled()
   })
 })
 
