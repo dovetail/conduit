@@ -184,6 +184,8 @@ interface Assignment {
   /** The worker reported it accepted this run and is preparing its workspace. */
   preparing: boolean
   assignedAt: number
+  /** Kept so a cancel sent while the worker is away reaches it on reconnect. */
+  cancelRequested?: boolean
   /**
    * Highest contiguous sequence durably applied. Tracks the delivery log's
    * cursor for event frames and additionally advances past the terminal frame,
@@ -248,7 +250,8 @@ export class WorkerControlPlane {
   private ignoreNextStarted = new Set<StartedSuppression>()
   /** Terminal sequences already applied; lost-ACK replay is acknowledged without re-finalizing. */
   private finalAcks = new Map<string, { workerId: string; sequence: number }>()
-  /** Replacement-process terminal recoveries: ACK frames without a live sink. */
+  /** Runs over for this server whose worker may still send frames: recovered as
+   *  terminal, or given up on before they started. ACKed without a live sink. */
   private terminalRuns = new Map<string, { workerId: string; durableSequence: number }>()
   /** Per-run serialize of decision+append/sink/cursor/ACK across sockets. */
   private runLocks = new Map<string, Promise<void>>()
@@ -365,8 +368,7 @@ export class WorkerControlPlane {
     this.waiters.get(workerId)?.reject(err)
     for (const a of [...this.runs.values()]) {
       if (a.workerId !== workerId || a.started) continue
-      this.sendOn(a.ws, { type: 'run:cancel', runId: a.spec.runId })
-      a.fail(err)
+      this.giveUpUnstarted(a, err)
     }
   }
 
@@ -414,6 +416,8 @@ export class WorkerControlPlane {
         ),
       }
       this.runs.set(runId, assignment)
+      this.terminalRuns.delete(runId)
+      this.finalAcks.delete(runId)
       this.sendOn(worker.ws, {
         type: 'run:assign',
         spec,
@@ -428,8 +432,21 @@ export class WorkerControlPlane {
     const runId = a.spec.runId
     if (this.runs.get(runId) !== a || a.started) return
     if (a.ws) this.ignoreNextStarted.add({ runId, generation: a.generation, ws: a.ws })
-    this.sendOn(a.ws, { type: 'run:cancel', runId })
-    a.fail(new Error(`Worker ${a.workerId} ${reason}`))
+    this.giveUpUnstarted(a, new Error(`Worker ${a.workerId} ${reason}`))
+  }
+
+  /**
+   * Fail a run that never started and have its worker drop it. The worker still
+   * reports how the run ended, and a one-shot worker exits only once that is
+   * acknowledged, so its frames must keep being answered.
+   */
+  private giveUpUnstarted(a: Assignment, err: Error): void {
+    const runId = a.spec.runId
+    if (this.isLiveSocket(a.ws)) {
+      this.terminalRuns.set(runId, { workerId: a.workerId, durableSequence: a.durableSequence })
+      this.sendOn(a.ws, { type: 'run:cancel', runId })
+    }
+    a.fail(err)
   }
 
   /**
@@ -482,10 +499,12 @@ export class WorkerControlPlane {
     }
   }
 
-  /** Send run:cancel on the currently bound socket (no-op if detached/unbound). */
+  /** Cancel a run on its worker: now if it is connected, otherwise when it reconnects. */
   requestCancel(runId: string): void {
     const a = this.runs.get(runId)
-    if (a) this.sendOn(a.ws, { type: 'run:cancel', runId })
+    if (!a) return
+    a.cancelRequested = true
+    this.sendOn(a.ws, { type: 'run:cancel', runId })
   }
 
   private buildHandle(runId: string, assignment: Assignment): WorkerHandle {
@@ -670,6 +689,9 @@ export class WorkerControlPlane {
         }
         await this.adoptPendingRuns(msg.workerId, ws, msg.pendingRunIds ?? [])
         this.notePreparing(ws, msg.preparingRunIds ?? [])
+        for (const runId of [...msg.activeRunIds, ...(msg.preparingRunIds ?? [])]) {
+          if (this.isOverFor(msg.workerId, runId)) this.sendOn(ws, { type: 'run:cancel', runId })
+        }
         break
       }
       case 'worker:heartbeat': {
@@ -745,8 +767,16 @@ export class WorkerControlPlane {
     workerId: string | undefined,
     msg: { runId: string; sequence?: number; workspacePath?: string; assignId?: string }
   ): Promise<void> {
-    if (this.ackIfFinalized(ws, workerId, msg.runId, msg.sequence)) return
-    if (this.ackIfTerminalRecovery(ws, workerId, msg.runId, msg.sequence)) return
+    const acked =
+      this.ackIfFinalized(ws, workerId, msg.runId, msg.sequence) ||
+      this.ackIfTerminalRecovery(ws, workerId, msg.runId, msg.sequence)
+    if (acked) {
+      // Older workers ignore a cancel that arrives before their CLI is up.
+      if (this.isOverFor(workerId, msg.runId)) {
+        this.sendOn(ws, { type: 'run:cancel', runId: msg.runId })
+      }
+      return
+    }
     const a = this.ownedAssignment(msg.runId, ws)
     if (!a) return
     if (!a.recovered && msg.assignId && msg.assignId !== a.assignId) return
@@ -840,6 +870,7 @@ export class WorkerControlPlane {
         new Error(`Worker ${a.workerId} failed to start run ${msg.runId} (status: ${msg.status})`)
       )
       a.durableSequence = msg.sequence
+      this.finalAcks.set(msg.runId, { workerId: a.workerId, sequence: msg.sequence })
       this.sendAck(ws, msg.runId, msg.sequence)
       return
     }
@@ -1016,6 +1047,11 @@ export class WorkerControlPlane {
     return true
   }
 
+  /** The run is over here even if the worker has yet to notice. */
+  private isOverFor(workerId: string | undefined, runId: string): boolean {
+    return workerId !== undefined && this.terminalRuns.get(runId)?.workerId === workerId
+  }
+
   private notifyRecoveryOutcome(
     recovered: RecoverRunResult,
     adopted: boolean
@@ -1048,6 +1084,10 @@ export class WorkerControlPlane {
     const done = this.finalAcks.get(runId)
     if (done && done.workerId === workerId) {
       this.sendAck(ws, runId, done.sequence)
+      // The worker ignores an ACK for a frame whose write it saw time out, and
+      // sends nothing until resumed. Asking for the last frame again covers
+      // that; a worker the ACK already satisfied has dropped the run.
+      this.sendOn(ws, { type: 'run:resume', runId, sequence: Math.max(0, done.sequence - 1) })
       return 'bound'
     }
     const existing = this.runs.get(runId)
@@ -1100,6 +1140,9 @@ export class WorkerControlPlane {
       runId: assignment.spec.runId,
       sequence: assignment.durableSequence,
     })
+    if (assignment.cancelRequested) {
+      this.sendOn(ws, { type: 'run:cancel', runId: assignment.spec.runId })
+    }
   }
 
   private installTerminalRecovery(recovered: RecoveredTerminalRun, ws: WebSocket): void {

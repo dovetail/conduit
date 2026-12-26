@@ -2151,4 +2151,67 @@ describe('WorkerControlPlane workspace preparation', () => {
     await vi.waitFor(() => expect(exits).toEqual(['failed']))
     expect(ctx.controlPlane.activeAssignmentCount).toBe(1)
   })
+
+  it('acknowledges the exit of a run it gave up on, so a one-shot worker can finish', async () => {
+    ctx = await startServer({ assignTimeoutMs: 50, prepareTimeoutMs: 100 })
+    const { worker, outcome } = await assignRun()
+    reportPreparing(worker)
+    expect(await worker.next(1_000)).toEqual({ type: 'run:cancel', runId: SPEC.runId })
+    await vi.waitFor(() => expect(outcome.error).toBeDefined())
+
+    sendJson(worker.ws, { type: 'run:exit', runId: SPEC.runId, sequence: 1, status: 'stopped', exitCode: null })
+    expect(await worker.next(500)).toEqual({ type: 'run:ack', runId: SPEC.runId, sequence: 1 })
+  })
+
+  it('cancels again when a worker starts a run the server already gave up on', async () => {
+    ctx = await startServer()
+    const { worker, assignId } = await assignRun()
+    ctx.controlPlane.cancelAssignTo('w1', new Error('stopped by the user'))
+    expect(await worker.next(500)).toEqual({ type: 'run:cancel', runId: SPEC.runId })
+
+    // Workers that cannot cancel during preparation ignore that and start anyway.
+    sendJson(worker.ws, { type: 'run:started', runId: SPEC.runId, sequence: 1, assignId })
+    expect(await worker.next(500)).toEqual({ type: 'run:ack', runId: SPEC.runId, sequence: 1 })
+    expect(await worker.next(500)).toEqual({ type: 'run:cancel', runId: SPEC.runId })
+  })
+
+  it('delivers a cancel requested while the worker was away', async () => {
+    ctx = await startServer({ reconnectTimeoutMs: 2_000 })
+    const { worker, outcome, assignId } = await assignRun()
+    sendJson(worker.ws, { type: 'run:started', runId: SPEC.runId, sequence: 1, assignId })
+    await vi.waitFor(() => expect(outcome.handle).toBeDefined())
+    worker.ws.terminate()
+    await waitDisconnected(ctx)
+    await outcome.handle!.cancel()
+
+    const resumed = await connectWorker(ctx, { activeRunIds: [SPEC.runId], pendingRunIds: [SPEC.runId] })
+    expect(await resumed.next(500)).toEqual({ type: 'run:resume', runId: SPEC.runId, sequence: 1 })
+    expect(await resumed.next(500)).toEqual({ type: 'run:cancel', runId: SPEC.runId })
+  })
+
+  it('cancels a run a reconnecting worker is still executing after the server recorded its end', async () => {
+    ctx = await startServer({
+      recoverRun: async (runId, workerId) => ({ kind: 'terminal', runId, workerId, durableSequence: 3 }),
+    })
+    const worker = await connectWorker(ctx, { activeRunIds: [SPEC.runId], pendingRunIds: [SPEC.runId] })
+    expect(await worker.next(500)).toEqual({ type: 'run:resume', runId: SPEC.runId, sequence: 3 })
+    expect(await worker.next(500)).toEqual({ type: 'run:cancel', runId: SPEC.runId })
+  })
+
+  it('asks for the unacknowledged tail again when a finished run is reported a second time', async () => {
+    ctx = await startServer()
+    const { worker, outcome, exits, assignId } = await assignRun()
+    sendJson(worker.ws, { type: 'run:started', runId: SPEC.runId, sequence: 1, assignId })
+    await vi.waitFor(() => expect(outcome.handle).toBeDefined())
+    sendJson(worker.ws, { type: 'run:exit', runId: SPEC.runId, sequence: 2, status: 'completed', exitCode: 0 })
+    await vi.waitFor(() => expect(exits).toEqual(['completed']))
+    worker.ws.terminate()
+    await waitDisconnected(ctx)
+
+    // The worker holds its sends until a resume, and ignores an ACK for a frame
+    // whose write it never saw succeed.
+    const resumed = await connectWorker(ctx, { pendingRunIds: [SPEC.runId] })
+    expect(await resumed.next(500)).toEqual({ type: 'run:ack', runId: SPEC.runId, sequence: 2 })
+    expect(await resumed.next(500)).toEqual({ type: 'run:resume', runId: SPEC.runId, sequence: 1 })
+  })
 })

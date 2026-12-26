@@ -190,4 +190,34 @@ describe('conduit-worker process', () => {
     expect(outcome.handle?.runId).toBe(RUN_ID)
     expect(await workerExit).toBe(0)
   }, 40_000)
+
+  it('stops a run cancelled mid-clone at once and exits', async () => {
+    await start({})
+    const { outcome } = assign()
+    await waitForGate('cloning')
+    plane.cancelAssignTo(WORKER_ID, new Error('stopped by the user'))
+    await vi.waitFor(() => expect(outcome.error?.message).toBe('stopped by the user'))
+
+    // The clone is still blocked: the worker must not wait for it.
+    expect(await workerExit).toBe(0)
+    expect(output).toMatch(/exited: stopped/)
+    expect(gateExists('claude.pid')).toBe(false)
+  }, 30_000)
+
+  it('leaves no agent running when a pooled worker finishes a cancelled clone', async () => {
+    await start({}, false)
+    assign()
+    await waitForGate('cloning')
+    plane.cancelAssignTo(WORKER_ID, new Error('stopped by the user'))
+    await vi.waitFor(() => expect(output).toMatch(/exited: stopped/), WAIT)
+
+    openGate('clone-ok')
+    await waitForGate('claude.pid')
+    const readPid = (): number => Number(fs.readFileSync(path.join(gates, 'claude.pid'), 'utf8'))
+    await vi.waitFor(() => expect(readPid()).toBeGreaterThan(0), WAIT)
+    const pid = readPid()
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), WAIT)
+    expect(output).not.toMatch(/exited: (failed|completed)/)
+    expect(worker.exitCode).toBeNull()
+  }, 30_000)
 })
