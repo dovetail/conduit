@@ -202,6 +202,64 @@ describe('reconcileOrphanedRuns', () => {
     expect(fs.readFileSync(orphan.logPath, 'utf8')).not.toContain(LOCAL_RESTART_MESSAGE)
   })
 
+  it.each([
+    ['a local run', { workerKind: 'local', workerId: undefined }, LOCAL_RESTART_MESSAGE, 0],
+    ['a remote run without a worker', { workerKind: 'fargate', workerId: undefined }, REMOTE_NO_WORKER_MESSAGE, 0],
+    ['a remote run whose worker never returned', { workerKind: 'fargate', workerId: 'w' }, EXPIRY_MESSAGE, RECONNECT_MS],
+  ])('records, broadcasts and announces %s once', async (_name, over, reason, waitMs) => {
+    const run = addRun({ id: 'orphan', ...over })
+    await reconcile()
+    await vi.advanceTimersByTimeAsync(waitMs)
+    await vi.advanceTimersByTimeAsync(RECONNECT_MS * 10)
+
+    const failed = { status: 'failed', endedAt: expect.any(Number), durationMs: expect.any(Number) }
+    expect(runs.get(run.id)).toMatchObject({ ...failed, lastLine: reason })
+    expect(broadcasts.filter(([channel]) => channel === 'run:statusChange')).toEqual([
+      ['run:statusChange', { runId: run.id, ...failed }],
+    ])
+    expect(publishRunResult).toHaveBeenCalledOnce()
+    expect(publishRunResult).toHaveBeenCalledWith('agent-1', expect.objectContaining({ id: run.id, lastLine: reason }))
+  })
+
+  it('does not hold up startup for a slow publish target', async () => {
+    addRun({ id: 'slow-publish', workerKind: 'local', workerId: undefined })
+    publishRunResult.mockReturnValueOnce(new Promise(() => {}))
+    await reconcile()
+    expect(runs.get('slow-publish')?.status).toBe('failed')
+  })
+
+  it('fails the other orphans when one cannot be saved', async () => {
+    addRun({ id: 'unsaved', workerKind: 'local', workerId: undefined })
+    addRun({ id: 'saved', workerKind: 'local', workerId: undefined })
+    updateRunIfRunning.mockRejectedValueOnce(new Error('database is unavailable'))
+    await reconcile()
+    expect(runs.get('saved')?.status).toBe('failed')
+    expect(captureException).toHaveBeenCalled()
+  })
+
+  it('tries again when an expired run cannot be saved', async () => {
+    const run = addRun({ id: 'expiry-db-down', workerKind: 'fargate' })
+    await reconcile()
+    getRun.mockRejectedValueOnce(new Error('database is unavailable'))
+    await vi.advanceTimersByTimeAsync(RECONNECT_MS)
+    expect(runs.get(run.id)?.status).toBe('running')
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(runs.get(run.id)?.status).toBe('failed')
+    expect(publishRunResult).toHaveBeenCalledOnce()
+  })
+
+  it('fails a run whose adoption never finishes', async () => {
+    const run = addRun({ id: 'adoption-hangs', workerKind: 'fargate' })
+    await reconcile()
+    await recoverRemoteRun(run.id, 'worker-1', () => {})
+
+    await vi.advanceTimersByTimeAsync(RECONNECT_MS)
+    expect(runs.get(run.id)?.status).toBe('running')
+    await vi.advanceTimersByTimeAsync(RECONNECT_MS)
+    expect(runs.get(run.id)?.status).toBe('failed')
+  })
+
   it('stopOrphanReconciliation prevents expiry of still-running remote orphans', async () => {
     const run = addRun({ id: 'stop-expiry', workerKind: 'remote', workerId: 'worker-1' })
     await reconcile()

@@ -231,8 +231,8 @@ export function setRunRetryStarterForTests(fn: RunStarter | null): void {
 }
 
 /** Deliver a finished run to its agent's publish targets and log each outcome. */
-async function publishRunOutcome(run: ExecutionRun, runner: RunnerType): Promise<void> {
-  const tags = { component: 'runner', op: 'publishRunResult', runId: run.id, runner }
+async function publishRunOutcome(run: ExecutionRun, runner?: RunnerType): Promise<void> {
+  const tags = { component: 'runner', op: 'publishRunResult', runId: run.id, ...(runner ? { runner } : {}) }
   try {
     const outcomes = (await publishRunResult(run.agentId, run)) ?? []
     for (const outcome of outcomes) {
@@ -247,6 +247,29 @@ async function publishRunOutcome(run: ExecutionRun, runner: RunnerType): Promise
     console.error(`[server/runner] Publish failed for run ${run.id}:`, err)
     reporter.captureException(err instanceof Error ? err : new Error(String(err)), { tags })
   }
+}
+
+/**
+ * Fail a run left over from a previous server process, which has no
+ * orchestration here to finalize it. Resolves false when the run had already
+ * ended. The notice is sent in the background so that a slow target cannot
+ * hold up startup.
+ */
+export async function failOrphanedRun(run: ExecutionRun, reason: string, broadcast: BroadcastFn): Promise<boolean> {
+  const endedAt = Date.now()
+  const durationMs = endedAt - run.startedAt
+  const failed = await updateRunIfRunning(run.id, {
+    status: 'failed',
+    endedAt,
+    durationMs,
+    lastLine: reason.slice(0, 500),
+  })
+  if (!failed) return false
+  appendRunLog(run.id, reason, run.logPath)
+  broadcast('run:statusChange', { runId: run.id, status: 'failed', endedAt, durationMs })
+  notifyRunFinalized()
+  void publishRunOutcome({ ...failed, logPath: run.logPath })
+  return true
 }
 
 /** Retries waiting out their backoff; calling one gives it up. */
