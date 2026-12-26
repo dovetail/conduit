@@ -1,6 +1,7 @@
-import { spawn } from 'child_process'
+import { spawn, type ChildProcess } from 'child_process'
 import * as fs from 'fs'
 import * as path from 'path'
+import { setTimeout as sleep } from 'timers/promises'
 
 /**
  * Redact any credentials embedded in a URL's userinfo (e.g.
@@ -29,10 +30,23 @@ export function redactCredentials(s: string): string {
  */
 export const DEFAULT_GIT_TIMEOUT_MS = 10 * 60 * 1000 // 10 min
 
-export function runGit(
-  args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}
-): Promise<string> {
+/** How long a killed process group gets to disappear before we stop waiting. */
+const KILL_GRACE_MS = 5_000
+
+export interface RunGitOptions {
+  cwd?: string
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+  /**
+   * On timeout, kill git's helper processes too and wait for them to go. A
+   * clone/fetch runs its transfer in children (`git-remote-https`, `index-pack`)
+   * that outlive a SIGKILL of git itself, so without this they can still be
+   * writing into a directory the caller is about to delete or clone into again.
+   */
+  killProcessGroup?: boolean
+}
+
+export function runGit(args: string[], options: RunGitOptions = {}): Promise<string> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, {
@@ -49,6 +63,7 @@ export function runGit(
         ...options.env,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: options.killProcessGroup,
     })
 
     let stdout = ''
@@ -59,8 +74,19 @@ export function runGit(
       if (settled) return
       settled = true
       // SIGKILL (not SIGTERM): a git process wedged on a lock may ignore TERM.
-      child.kill('SIGKILL')
-      reject(new Error(redactCredentials(`git ${args[0]} timed out after ${timeoutMs}ms`)))
+      const fail = (): void =>
+        reject(new Error(redactCredentials(`git ${args[0]} timed out after ${timeoutMs}ms`)))
+      if (!options.killProcessGroup) {
+        child.kill('SIGKILL')
+        fail()
+        return
+      }
+      const grace = setTimeout(fail, KILL_GRACE_MS)
+      child.once('close', () => {
+        clearTimeout(grace)
+        fail()
+      })
+      killGroup(child)
     }, timeoutMs)
     // Don't let a pending git timeout keep the event loop (or a test) alive.
     if (typeof timer.unref === 'function') timer.unref()
@@ -86,6 +112,160 @@ export function runGit(
       reject(new Error(`Failed to spawn git: ${err.message}`))
     })
   })
+}
+
+/** SIGKILL a `detached` child together with everything it spawned. */
+function killGroup(child: ChildProcess): void {
+  try {
+    if (child.pid !== undefined) {
+      process.kill(-child.pid, 'SIGKILL')
+      return
+    }
+  } catch {
+    // The group is already gone, or was never created.
+  }
+  child.kill('SIGKILL')
+}
+
+/** True when a git/auth error message is a rejected credential, not a transient fault. */
+export function isRepoAuthenticationError(message: string): boolean {
+  return /authentication failed|invalid username or token|could not read username|repository not found|HTTP Basic: Access denied|permission denied \(publickey|host key verification failed/i.test(
+    message
+  )
+}
+
+/** Failures that another attempt cannot fix. Checked first, because git often
+ *  reports one of these alongside a generic "early EOF" or "hung up". */
+const PERMANENT_GIT_ERROR_RE = new RegExp(
+  [
+    'returned error: 4(?!29)\\d\\d',
+    'HTTP 4(?!29)\\d\\d',
+    'could not read password',
+    'permission denied',
+    'access denied',
+    "repository '.*' not found",
+    'does not appear to be a git repository',
+    'remote branch .* not found',
+    "couldn't find remote ref",
+    'remote host identification has changed',
+    'certificate problem',
+    'disk quota exceeded',
+  ].join('|'),
+  'i'
+)
+
+const TRANSIENT_GIT_ERROR_RE = new RegExp(
+  [
+    'could not resolve (?:host|proxy)',
+    'temporary failure in name resolution',
+    'name or service not known',
+    'failed to connect to',
+    "couldn't connect to server",
+    'connection (?:was )?(?:reset|refused|aborted)',
+    'connection closed by',
+    'connection to .* closed by remote host',
+    '(?:connection|operation|handshake|i/o) time(?:d )?out',
+    'timed out after \\d+ms',
+    'operation too slow',
+    'network is unreachable',
+    'no route to host',
+    'empty reply from server',
+    'SSL_ERROR_SYSCALL',
+    'SSL_read:.*(?:unexpected eof|errno)',
+    'gnutls.*(?:recv|send) error',
+    'returned error: (?:429|5\\d\\d)',
+    'HTTP (?:429|5\\d\\d)',
+    'RPC failed',
+    'early EOF',
+    'unexpected disconnect',
+    'hung up unexpectedly',
+  ].join('|'),
+  'i'
+)
+
+/**
+ * True when a git failure looks like a network or remote-side blip that a fresh
+ * attempt may get past. Anything unrecognised is treated as permanent.
+ */
+export function isTransientGitNetworkError(message: string): boolean {
+  if (isRepoAuthenticationError(message) || isDiskFullError(message)) return false
+  return !PERMANENT_GIT_ERROR_RE.test(message) && TRANSIENT_GIT_ERROR_RE.test(message)
+}
+
+export interface GitRetryPolicy {
+  /** Pause before each retry; its length is the number of retries. */
+  retryDelaysMs: readonly number[]
+  /** Longest any single attempt may run. */
+  attemptTimeoutMs: number
+  /** Bound on all attempts and pauses together. */
+  budgetMs: number
+  /** Don't start a retry with less than this left. */
+  minAttemptMs: number
+}
+
+/**
+ * A run waits on its clone and the server gives up on a worker that takes too
+ * long to start, so the budget is shared: after an attempt that used its full
+ * 10 minutes, a retry gets only the remainder, not another 10.
+ */
+export const GIT_NETWORK_RETRY_POLICY: GitRetryPolicy = {
+  retryDelaysMs: [5_000, 20_000],
+  attemptTimeoutMs: DEFAULT_GIT_TIMEOUT_MS,
+  budgetMs: 13 * 60 * 1000,
+  minAttemptMs: 30_000,
+}
+
+/**
+ * Abort an HTTP transfer that has been silent for five minutes, so a dead
+ * connection leaves most of the budget for a retry instead of using up a whole
+ * attempt. Not shorter: while a server prepares a large pack it sends only
+ * keepalives of a few bytes, which curl's bytes-per-second check rounds to zero.
+ */
+const HTTP_STALL_ENV = { GIT_HTTP_LOW_SPEED_LIMIT: '1', GIT_HTTP_LOW_SPEED_TIME: '300' }
+
+/**
+ * Run a git command that talks to a remote, retrying transient network failures
+ * within the policy's time budget. `reset` undoes a failed attempt's partial
+ * output before the next one.
+ */
+async function runNetworkGit(
+  args: string[],
+  options: Pick<RunGitOptions, 'cwd' | 'env'>,
+  policy: GitRetryPolicy,
+  reset?: () => Promise<void>
+): Promise<string> {
+  const deadline = Date.now() + policy.budgetMs
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await runGit(args, {
+        cwd: options.cwd,
+        env: { ...HTTP_STALL_ENV, ...options.env },
+        timeoutMs: Math.min(policy.attemptTimeoutMs, deadline - Date.now()),
+        killProcessGroup: true,
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      const giveUp = (): Error =>
+        attempt === 1 && err instanceof Error
+          ? err
+          : new Error(`${message} (after ${attempt} attempts)`, { cause: err })
+
+      const delayMs = policy.retryDelaysMs[attempt - 1]
+      if (delayMs === undefined || !isTransientGitNetworkError(message)) throw giveUp()
+      try {
+        await reset?.()
+      } catch (resetErr) {
+        console.error(`[gitOps] could not clear a failed git ${args[0]} for a retry:`, resetErr)
+        throw giveUp()
+      }
+      if (deadline - Date.now() - delayMs < policy.minAttemptMs) throw giveUp()
+      console.warn(
+        `[gitOps] git ${args[0]} attempt ${attempt} of ${policy.retryDelaysMs.length + 1} failed, ` +
+          `retrying in ${Math.round(delayMs / 1000)}s: ${message}`
+      )
+      await sleep(delayMs)
+    }
+  }
 }
 
 /** GitHub's username for token auth over HTTPS. GitLab accepts any username
@@ -186,6 +366,34 @@ export async function cloneRepo(
   } finally {
     clonesInProgress.delete(tmpPath)
   }
+}
+
+/**
+ * Shallow-clone a repository into an existing, empty run workspace.
+ *
+ * `--depth 1` already limits the clone to the one branch and its tip commit.
+ * Tags are left at git's default: `--no-tags` would be saved in the checkout's
+ * config and change what the agent's own `git fetch` brings in.
+ */
+export async function cloneRunWorkspace(
+  url: string,
+  workspacePath: string,
+  branch: string,
+  auth?: string | GitAuth,
+  policy: GitRetryPolicy = GIT_NETWORK_RETRY_POLICY
+): Promise<void> {
+  const a = normalizeAuth(auth)
+  await runNetworkGit(
+    ['clone', '--depth', '1', '--branch', branch, authUrlFor(url, a), workspacePath],
+    { env: a.env },
+    policy,
+    async () => {
+      await fs.promises.rm(workspacePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+      // Private like the mkdtemp directory it replaces: the checkout's config
+      // holds the clone token.
+      await fs.promises.mkdir(workspacePath, { mode: 0o700 })
+    }
+  )
 }
 
 /**
@@ -377,18 +585,19 @@ export interface WorktreeGitConfig {
   tokenUsername?: string
   authorName: string
   authorEmail: string
+  /** Bound for each of the (purely local) config writes. */
+  timeoutMs?: number
 }
 
 export async function configureWorktreeGit(
   worktreePath: string,
   opts: WorktreeGitConfig
 ): Promise<void> {
-  await runGit(['config', 'user.name', opts.authorName], { cwd: worktreePath })
-  await runGit(['config', 'user.email', opts.authorEmail], { cwd: worktreePath })
+  const runOpts = { cwd: worktreePath, timeoutMs: opts.timeoutMs }
+  await runGit(['config', 'user.name', opts.authorName], runOpts)
+  await runGit(['config', 'user.email', opts.authorEmail], runOpts)
   if (opts.token && opts.url.startsWith('https://')) {
-    await runGit(['remote', 'set-url', 'origin', buildAuthUrl(opts.url, opts.token, opts.tokenUsername)], {
-      cwd: worktreePath,
-    })
+    await runGit(['remote', 'set-url', 'origin', buildAuthUrl(opts.url, opts.token, opts.tokenUsername)], runOpts)
   }
 }
 

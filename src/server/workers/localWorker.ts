@@ -8,7 +8,7 @@ import { installCursorMcpConfig } from './cursorMcpConfig'
 import { installRepoCredentials } from './repoCredentials'
 import { materializeSshKey, type MaterializedSshKey } from '../sshKey'
 import { startMcpAuthRelay, type McpAuthRelay } from './mcpAuthRelay'
-import { createConfiguredWorktree, removeWorktree, runGit, buildAuthUrl, configureWorktreeGit, DEFAULT_GIT_TIMEOUT_MS } from '../gitOps'
+import { cloneRunWorkspace, configureWorktreeGit, createConfiguredWorktree, removeWorktree } from '../gitOps'
 import { buildClaudeArgs, parseClaudeEvents } from '../../main/execution/adapters/claude'
 import { buildAmpArgs, parseAmpEvents } from '../../main/execution/adapters/amp'
 import { buildCursorArgs, cursorSessionId, parseCursorEvents } from '../../main/execution/adapters/cursor'
@@ -25,6 +25,9 @@ import { WORKSPACES_BASE } from '../../main/utils/paths'
 
 /** Stderr kept to judge why the CLI died (only its last line is inspected). */
 const STDERR_TAIL_BYTES = 4096
+
+/** Bound per config write after a clone, so prep stays close to the clone's own budget. */
+const CLONE_CONFIG_TIMEOUT_MS = 20_000
 
 export interface LocalWorkerOptions {
   /** cursor-agent session resumes per run (default from CONDUIT_CURSOR_RESUME_MAX_ATTEMPTS). `0` disables. */
@@ -113,17 +116,18 @@ export class LocalWorkerFactory implements WorkerFactory {
         // materialize the checkout. The clone dir is disposable → ephemeral.
         workspacePath = createWorkspace(spec.runId)
         ephemeral = true
-        const url = ws.repo.token ? buildAuthUrl(ws.repo.url, ws.repo.token, ws.repo.tokenUsername) : ws.repo.url
-        await runGit(
-          ['clone', '--depth', '1', '--branch', ws.repo.defaultBranch, url, workspacePath],
-          { timeoutMs: DEFAULT_GIT_TIMEOUT_MS, env: sshKey?.env }
-        )
+        await cloneRunWorkspace(ws.repo.url, workspacePath, ws.repo.defaultBranch, {
+          token: ws.repo.token,
+          tokenUsername: ws.repo.tokenUsername,
+          env: sshKey?.env,
+        })
         await configureWorktreeGit(workspacePath, {
           url: ws.repo.url,
           token: ws.repo.token,
           tokenUsername: ws.repo.tokenUsername,
           authorName: ws.repo.authorName,
           authorEmail: ws.repo.authorEmail,
+          timeoutMs: CLONE_CONFIG_TIMEOUT_MS,
         })
       }
     } catch (err) {

@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { EventEmitter } from 'events'
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
 
 // A fake git child that NEVER exits (models a `git` blocked on a lock or a
 // credential prompt with no TTY). `kill` records that it was signalled and then
@@ -23,7 +26,12 @@ vi.mock('child_process', () => ({
   }),
 }))
 
-import { runGit } from './gitOps'
+// Route the retry pause through the global timer so fake timers drive it.
+vi.mock('timers/promises', () => ({
+  setTimeout: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+}))
+
+import { cloneRunWorkspace, runGit } from './gitOps'
 
 describe('runGit timeout', () => {
   beforeEach(() => {
@@ -48,5 +56,43 @@ describe('runGit timeout', () => {
     expect(outcome.ok).toBe(false)
     if (!outcome.ok) expect(outcome.err.message).toMatch(/timed out/i)
     expect(children[0].killed).toBe(true)
+  })
+})
+
+describe('cloneRunWorkspace time budget', () => {
+  let workspace: string
+  beforeEach(() => {
+    children.length = 0
+    workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'conduit-clone-budget-'))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    fs.rmSync(workspace, { recursive: true, force: true })
+  })
+
+  it('gives a clone that timed out only what is left of the budget', async () => {
+    const startedAt = Date.now()
+    let failedAt = 0
+    let message = ''
+    void cloneRunWorkspace('https://example.com/a/b.git', workspace, 'main').catch((err: Error) => {
+      failedAt = Date.now()
+      message = err.message
+    })
+
+    // The directory reset between attempts is real I/O, so step the clock
+    // rather than jumping past it.
+    for (let i = 0; i < 20 * 60 && !failedAt; i++) {
+      await vi.advanceTimersByTimeAsync(1000)
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+
+    expect(children).toHaveLength(2)
+    expect(children.every((c) => c.killed)).toBe(true)
+    expect(message).toMatch(/timed out/)
+    expect((failedAt - startedAt) / 60_000).toBeGreaterThan(10)
+    expect((failedAt - startedAt) / 60_000).toBeLessThan(13.5)
   })
 })

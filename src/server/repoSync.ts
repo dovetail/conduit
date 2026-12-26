@@ -1,6 +1,6 @@
 import * as fs from 'fs'
 import { listRepositories, getRepository, updateRepository } from '../main/db/queries/repositories'
-import { cloneRepo, fetchRepo, isDiskFullError, diskFullMessage } from './gitOps'
+import { cloneRepo, fetchRepo, isDiskFullError, isRepoAuthenticationError, diskFullMessage } from './gitOps'
 import { missingCredentialMessage, resolveRepoAuth, toGitAuth, type ResolvedRepoAuth } from './repoAuth'
 import { gitAuthHint } from './repoCredentials'
 import { withSshKey } from './sshKey'
@@ -40,12 +40,7 @@ export function isInSyncBackoff(state: SyncFailureState | undefined, now: number
   return state !== undefined && now < state.nextAttemptAt
 }
 
-/** True when a git/auth error message is a rejected credential, not a transient fault. */
-export function isRepoAuthenticationError(message: string): boolean {
-  return /authentication failed|invalid username or token|could not read username|repository not found|HTTP Basic: Access denied|permission denied \(publickey|host key verification failed/i.test(
-    message
-  )
-}
+export { isRepoAuthenticationError }
 
 /** Auth-relevant repository updates should force an immediate sync retry. */
 export function repositoryUpdateNeedsSync(

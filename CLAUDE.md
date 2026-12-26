@@ -237,7 +237,13 @@ server does not need the old factory's in-memory task ARN for that normal path.
 **Remote run specifics**: repo agents use `workspace.kind: 'repo-clone'` — a
 shallow clone straight from the remote with the run's short-lived token (no
 server bare-clone dependency); `fixedDir` agents are rejected for remote (the
-path only exists on the server host). The worker sweeps its own workspaces and
+path only exists on the server host). The clone (`cloneRunWorkspace` in
+`src/server/gitOps.ts`) retries transient network failures twice (after 5s and
+20s, into an emptied directory) inside one 13-minute budget; an attempt that
+timed out leaves its retry only the remainder. Auth, missing repo/branch,
+host-key and disk-full failures are never retried. With the config writes that
+follow, workspace prep is bounded at about 14 minutes, so the server's
+assign → started timeout must be longer than that for the retries to matter. The worker sweeps its own workspaces and
 per-run configs post-run plus a startup sweep (6h grace). Runs record
 `workerKind`/`workerId` (`runs` columns) for traceability.
 
