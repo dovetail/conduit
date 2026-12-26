@@ -190,3 +190,55 @@ export function startMemoryMonitor(intervalMs: number = MEMORY_SAMPLE_INTERVAL_M
   if (typeof id.unref === 'function') id.unref()
   return () => clearInterval(id)
 }
+
+/** Tighter than the process-wide monitor: a fan-out of subagents can fill a task in a minute. */
+const RUN_MEMORY_SAMPLE_INTERVAL_MS = 15_000
+/** Repeat a level already logged at most this often, so hovering at a threshold stays readable. */
+const RUN_MEMORY_REPEAT_MS = 5 * 60_000
+
+export interface RunMemoryWatchOptions {
+  intervalMs?: number
+  repeatMs?: number
+  measure?: () => Promise<MemoryPressure>
+}
+
+/**
+ * Write memory pressure into a run's own log while it executes. A worker that
+ * runs out of memory often cannot say so, which leaves the last line logged on
+ * the way up as the only evidence. Returns a stop function.
+ */
+export function startRunMemoryWatch(
+  emit: (text: string) => void,
+  { intervalMs = RUN_MEMORY_SAMPLE_INTERVAL_MS, repeatMs = RUN_MEMORY_REPEAT_MS, measure = measureMemoryPressure }: RunMemoryWatchOptions = {}
+): () => void {
+  let previous: MemoryPressureLevel = 'ok'
+  const loggedAt = new Map<MemoryPressureLevel, number>()
+  let stopped = false
+
+  const sample = async (): Promise<void> => {
+    try {
+      const { usedBytes, limitBytes, usedFraction } = await measure()
+      if (stopped) return
+      const level = classifyMemoryUsage(usedFraction)
+      const rising = shouldEscalate(previous, level)
+      previous = level
+      if (!rising || Date.now() - (loggedAt.get(level) ?? -Infinity) < repeatMs) return
+      loggedAt.set(level, Date.now())
+      const mib = (bytes: number): number => Math.round(bytes / (1024 * 1024))
+      emit(
+        `[Conduit: memory ${Math.round(usedFraction * 100)}% used ` +
+          `(${mib(usedBytes)} of ${mib(limitBytes)} MiB) on the machine running this agent.]`
+      )
+    } catch (err) {
+      console.error('[memory] Could not sample memory for a run:', err)
+    }
+  }
+
+  void sample()
+  const timer = setInterval(() => void sample(), intervalMs)
+  timer.unref()
+  return () => {
+    stopped = true
+    clearInterval(timer)
+  }
+}
