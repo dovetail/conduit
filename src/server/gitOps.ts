@@ -459,7 +459,8 @@ export async function fetchRepo(
   clonePath: string,
   url: string,
   branch: string,
-  auth?: string | GitAuth
+  auth?: string | GitAuth,
+  policy: GitRetryPolicy = GIT_NETWORK_RETRY_POLICY
 ): Promise<void> {
   const a = normalizeAuth(auth)
   const authUrl = authUrlFor(url, a)
@@ -469,7 +470,7 @@ export async function fetchRepo(
   // can be worktreed from. Without it that case fails loudly ("couldn't find
   // remote ref") and the last good ref survives. A single-branch bare clone has
   // no other refs to prune anyway.
-  await runGit(['fetch', authUrl, branchFetchRefspec(branch)], { cwd: clonePath, env: a.env })
+  await runNetworkGit(['fetch', authUrl, branchFetchRefspec(branch)], { cwd: clonePath, env: a.env }, policy)
 }
 
 /**

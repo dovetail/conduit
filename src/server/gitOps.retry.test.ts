@@ -6,6 +6,7 @@ import * as path from 'path'
 import {
   GIT_NETWORK_RETRY_POLICY,
   cloneRunWorkspace,
+  fetchRepo,
   isTransientGitNetworkError,
   runGit,
   type GitRetryPolicy,
@@ -187,6 +188,31 @@ describe('retrying network git commands', () => {
     expect(warn).toHaveBeenCalledTimes(2)
     const said = [err.message, String((err.cause as Error).message), ...warn.mock.calls.flat().map(String)].join('\n')
     expect(said).not.toContain('ghs_supersecret')
+  })
+
+  it('advances a bare clone when a fetch recovers from a network failure', async () => {
+    vi.stubEnv('FAKE_GIT_LOG', log)
+    vi.stubEnv('FAKE_GIT_FAILURES', '0')
+    const clone = path.join(base, 'mirror.git')
+    git(base, 'clone', '-q', '--bare', remoteUrl, clone)
+    const src = path.join(base, 'src')
+    git(src, 'commit', '-qm', 'three', '--allow-empty')
+    git(src, 'push', '-q', path.join(base, 'remote.git'), 'main')
+    fs.rmSync(log, { force: true })
+    env.FAKE_GIT_FAILURES = '1'
+    env.FAKE_GIT_STDERR = "fatal: unable to access 'https://github.com/a/b/': SSL connection timeout"
+    await fetchRepo(clone, remoteUrl, 'main', { env }, FAST)
+
+    expect(attempts()).toBe(2)
+    expect(git(clone, 'rev-parse', 'main')).toBe(git(src, 'rev-parse', 'main'))
+  })
+
+  it('still fails a fetch when the network stays down', async () => {
+    env.FAKE_GIT_FAILURES = '99'
+    env.FAKE_GIT_STDERR = 'fatal: Recv failure: Connection reset by peer'
+    await expect(
+      fetchRepo(path.join(base, 'remote.git'), remoteUrl, 'main', { env }, FAST)
+    ).rejects.toThrow(/git fetch failed .*Connection reset by peer \(after 3 attempts\)/)
   })
 })
 

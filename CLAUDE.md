@@ -643,6 +643,7 @@ All data lives under `~/.conduit/` (or `$CONDUIT_DATA_DIR`):
 - `conduit.db` — SQLite database
 - `logs/` — NDJSON run logs (`{runId}.jsonl`), plus a `{runId}.jsonl.cursor` sidecar for remote runs whose log hit the size cap
 - `repos/` — Bare git clones for managed repositories; each run gets an isolated worktree under `repos/<id>/worktrees-run/<uuid>`
+  The 5-minute sync fetch retries transient network failures in place (same policy as the run clone); if they persist the repo goes to `error`, the failure is reported once per streak, and later syncs back off from 10 min to 4 h. Remote runs never wait on this clone, except that an `sshkey` repo needs one successful sync to pin its host key
 - `prefs.json` — Key-value preferences (GitHub PAT stored as base64)
 
 Repo-less runs instead use an ephemeral workspace `os.tmpdir()/conduit-<runId>-<rand>` plus a per-run MCP config `os.tmpdir()/conduit-mcp-<runId>.json`.
