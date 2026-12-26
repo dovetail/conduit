@@ -850,6 +850,36 @@ describe('WorkerControlPlane', () => {
     await kept
   }, 1_000)
 
+  it('remembers a cancel that arrives before the run is handed over', async () => {
+    ctx.controlPlane.requestCancel(SPEC.runId)
+    const sink = { onEvent: () => {}, onExit: () => {} }
+    await expect(ctx.controlPlane.assignTo('fargate-run-1', SPEC, sink, 2_000)).rejects.toThrow(/run-1.*cancelled/i)
+
+    const worker = await connectWorker(ctx)
+    ctx.controlPlane.requestCancel(SPEC.runId)
+    await expect(ctx.controlPlane.assign(SPEC, sink)).rejects.toThrow(/run-1.*cancelled/i)
+    expect(await nextOrTimeout(worker.next, 60)).toBe('timeout')
+  }, 1_000)
+
+  it('leaves workers that report in after stop to the replacement server', async () => {
+    const socket = await connectSocket(ctx)
+    const received: string[] = []
+    socket.on('message', (d) => received.push(d.toString()))
+    const closed = new Promise<number>((resolve) => socket.once('close', (code) => resolve(code)))
+    ctx.controlPlane.stop()
+    sendJson(socket, {
+      type: 'worker:hello',
+      workerId: 'w1',
+      capabilities: { runners: ['claude'], version: '2' },
+      activeRunIds: ['run-1'],
+      pendingRunIds: ['run-1'],
+    })
+    expect(await closed).toBe(1001)
+    expect(received).toEqual([])
+    expect(ctx.controlPlane.connectedWorkerCount).toBe(0)
+    await expect(connectSocket(ctx)).rejects.toThrow(/503/)
+  }, 1_000)
+
   it('fails a pending assignment (not yet started) when the worker disconnects', async () => {
     const worker = await connectWorker(ctx)
     const handlePromise = ctx.controlPlane.assign(SPEC, { onEvent: () => {}, onExit: () => {} })
