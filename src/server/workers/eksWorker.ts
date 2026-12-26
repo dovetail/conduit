@@ -81,14 +81,28 @@ export function resolveEksConfig(env: NodeJS.ProcessEnv = process.env): EksWorke
   }
 }
 
+const SHUTDOWN_DEADLINE_MS = 8_000
+const SHUTDOWN_RETRY_BACKOFF_MS = 250
+
 export class EksWorkerFactory implements WorkerFactory {
   readonly kind = 'eks'
   private batchApi: BatchV1Api
+  /** Created Jobs that have not yet been deleted, keyed by runId. */
+  private readonly active = new Map<string, string>()
+  /** Runs whose worker has started execution; shutdown leaves these Jobs running. */
+  private readonly started = new Set<string>()
+  /** In-flight createNamespacedJob calls so shutdown waits and deletes any Job they create. */
+  private readonly launching = new Set<Promise<void>>()
+  /** In-flight delete calls keyed by jobName so shutdown and startRun share one delete. */
+  private readonly deleting = new Map<string, Promise<boolean>>()
+  private readonly shutdownDeadlineMs: number
+  private closed = false
 
   constructor(
     private controlPlane: WorkerControlPlane,
     private config: EksWorkerConfig,
-    batchApi?: BatchV1Api
+    batchApi?: BatchV1Api,
+    options?: { shutdownDeadlineMs?: number }
   ) {
     if (batchApi) {
       this.batchApi = batchApi
@@ -97,12 +111,19 @@ export class EksWorkerFactory implements WorkerFactory {
       kc.loadFromDefault()
       this.batchApi = kc.makeApiClient(BatchV1Api)
     }
+    this.shutdownDeadlineMs = options?.shutdownDeadlineMs ?? SHUTDOWN_DEADLINE_MS
   }
 
   async startRun(spec: RunSpec, sink: WorkerEventSink): Promise<WorkerHandle> {
     const { runId } = spec
     const workerId = `eks-${runId}`
     const jobName = `conduit-run-${runId}`
+
+    if (this.closed) {
+      throw markNotRetryable(
+        new Error(`EKS worker factory is shutting down; refusing to start run ${runId}`)
+      )
+    }
 
     // Delete the Job when the run ends for any reason. Fires into the wrapped
     // sink so it happens on normal exit, failure, and lease-loss alike, but not
@@ -122,21 +143,43 @@ export class EksWorkerFactory implements WorkerFactory {
       },
     }
 
+    let finishLaunch!: () => void
+    const launchDone = new Promise<void>((resolve) => {
+      finishLaunch = resolve
+    })
+    this.launching.add(launchDone)
+
     try {
       await this.batchApi.createNamespacedJob({
         namespace: this.config.namespace,
         body: this.buildJobManifest(jobName, workerId, spec),
       })
+      // Register before signaling launchDone so shutdown() observes the Job in
+      // active instead of racing past an empty launching set.
+      this.active.set(runId, jobName)
     } catch (err) {
       throw new Error(
         `Failed to create Kubernetes Job ${jobName} in namespace ${this.config.namespace}: ` +
           (err instanceof Error ? err.message : String(err)),
         { cause: err }
       )
+    } finally {
+      this.launching.delete(launchDone)
+      finishLaunch()
+    }
+
+    if (this.closed) {
+      await this.deleteJob(jobName, runId)
+      throw markNotRetryable(
+        new Error(`EKS worker factory is shutting down; deleted Job ${jobName} for run ${runId}`)
+      )
     }
 
     try {
       const handle = await this.controlPlane.assignTo(workerId, spec, wrappedSink, this.config.connectTimeoutMs)
+      if (this.active.has(runId) && !this.deleting.has(jobName)) {
+        this.started.add(runId)
+      }
       return {
         ...handle,
         cancel: async () => {
@@ -201,19 +244,35 @@ export class EksWorkerFactory implements WorkerFactory {
     }
   }
 
-  private async deleteJob(jobName: string, runId: string): Promise<boolean> {
+  private deleteJob(jobName: string, runId: string): Promise<boolean> {
+    const existing = this.deleting.get(jobName)
+    if (existing) return existing
+    const pending = this.deleteJobOnce(jobName, runId).finally(() => {
+      this.deleting.delete(jobName)
+    })
+    this.deleting.set(jobName, pending)
+    return pending
+  }
+
+  private async deleteJobOnce(jobName: string, runId: string): Promise<boolean> {
     try {
       await this.batchApi.deleteNamespacedJob({
         name: jobName,
         namespace: this.config.namespace,
         propagationPolicy: 'Background',
       })
+      this.active.delete(runId)
+      this.started.delete(runId)
       return true
     } catch (err) {
       // 404 is fine (TTL controller beat us to it); anything else is worth a
       // signal since it leaks cluster resources.
       const status = (err as { statusCode?: number }).statusCode ?? (err as { code?: number }).code
-      if (status === 404) return true
+      if (status === 404) {
+        this.active.delete(runId)
+        this.started.delete(runId)
+        return true
+      }
       console.error(`[workers/eks] Failed to delete Job ${jobName} (run ${runId}):`, err)
       reporter.captureException(err, {
         tags: { component: 'workers/eks', op: 'deleteJob', runId },
@@ -223,7 +282,40 @@ export class EksWorkerFactory implements WorkerFactory {
   }
 
   async shutdown(): Promise<void> {
-    // Jobs are deleted per-run on exit; a server shutdown leaves the TTL
-    // controller to reap any in-flight Jobs' remains.
+    this.closed = true
+    const deadline = Date.now() + this.shutdownDeadlineMs
+    const unstarted = () => [...this.active.entries()].filter(([runId]) => !this.started.has(runId))
+    while (this.launching.size > 0 || unstarted().length > 0) {
+      if (unstarted().length > 0) {
+        await Promise.allSettled(
+          unstarted().map(([runId, jobName]) => this.deleteJob(jobName, runId))
+        )
+      }
+      if (this.launching.size === 0 && unstarted().length === 0) return
+      const remainingMs = deadline - Date.now()
+      if (remainingMs <= 0) {
+        throw new Error(
+          `Failed to delete ${unstarted().length} EKS Job(s) and drain ${this.launching.size} in-flight launch(es) before shutdown deadline`
+        )
+      }
+      const waitMs =
+        unstarted().length > 0 ? Math.min(SHUTDOWN_RETRY_BACKOFF_MS, remainingMs) : remainingMs
+      if (this.launching.size > 0) {
+        await waitWithTimeout(Promise.race([...this.launching]), waitMs)
+      } else {
+        await new Promise((r) => setTimeout(r, waitMs))
+      }
+    }
   }
+}
+
+function waitWithTimeout(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms)
+    timer.unref()
+  })
+  return Promise.race([promise.then(() => undefined, () => undefined), timeout]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
 }

@@ -84,4 +84,82 @@ describe('EksWorkerFactory', () => {
     expect((errBg as { retryable?: unknown }).retryable).toBe(false)
     expect(isRetryableStartFailure(errBg, 'eks')).toBe(false)
   })
+
+  it('refuses startRun after shutdown without creating a Job', async () => {
+    batchApi.createNamespacedJob.mockClear()
+    const config = resolveEksConfig({
+      CONDUIT_EKS_WORKER_IMAGE: 'conduit:test',
+      CONDUIT_SERVER_URL: 'wss://conduit.example.test/ws/worker',
+    })
+    const plane = { assignTo: vi.fn() } as unknown as WorkerControlPlane
+    const factory = new EksWorkerFactory(plane, config, batchApi as unknown as BatchV1Api)
+
+    await factory.shutdown()
+    await expect(factory.startRun(SPEC, { onEvent: () => {}, onExit: () => {} })).rejects.toThrow(/shutting down/i)
+    expect(batchApi.createNamespacedJob).not.toHaveBeenCalled()
+  })
+
+  it('shutdown waits for an in-flight createNamespacedJob and deletes the Job it created', async () => {
+    let finishCreate!: () => void
+    batchApi.createNamespacedJob.mockImplementationOnce(
+      () => new Promise((resolve) => (finishCreate = () => resolve({})))
+    )
+    const config = resolveEksConfig({
+      CONDUIT_EKS_WORKER_IMAGE: 'conduit:test',
+      CONDUIT_SERVER_URL: 'wss://conduit.example.test/ws/worker',
+    })
+    const assignTo = vi.fn()
+    const plane = { assignTo } as unknown as WorkerControlPlane
+    const factory = new EksWorkerFactory(plane, config, batchApi as unknown as BatchV1Api)
+
+    const startP = factory.startRun(SPEC, { onEvent: () => {}, onExit: () => {} })
+    await vi.waitFor(() => expect(finishCreate).toBeDefined())
+
+    let shutdownDone = false
+    const shutdownP = factory.shutdown().then(() => { shutdownDone = true })
+    await new Promise((r) => setTimeout(r, 25))
+    expect(shutdownDone).toBe(false)
+
+    finishCreate()
+    await expect(startP).rejects.toThrow(/shutting down/i)
+    await expect(shutdownP).resolves.toBeUndefined()
+    expect(assignTo).not.toHaveBeenCalled()
+    expect(deleteNamespacedJob).toHaveBeenCalledTimes(1)
+  })
+
+  it('shutdown deletes unstarted Jobs and leaves started Jobs running', async () => {
+    const config = resolveEksConfig({
+      CONDUIT_EKS_WORKER_IMAGE: 'conduit:test',
+      CONDUIT_SERVER_URL: 'wss://conduit.example.test/ws/worker',
+    })
+    const assignTo = vi.fn()
+      .mockResolvedValueOnce({ runId: 'run-started', workerId: 'eks-run-started', ephemeral: false, cancel: async () => {} })
+      .mockReturnValueOnce(new Promise(() => {}))
+    const plane = { assignTo } as unknown as WorkerControlPlane
+    const factory = new EksWorkerFactory(plane, config, batchApi as unknown as BatchV1Api)
+
+    await factory.startRun({ ...SPEC, runId: 'run-started' }, { onEvent: () => {}, onExit: () => {} })
+    void factory.startRun({ ...SPEC, runId: 'run-unstarted' }, { onEvent: () => {}, onExit: () => {} }).catch(() => {})
+    await vi.waitFor(() => expect(assignTo).toHaveBeenCalledTimes(2))
+
+    await factory.shutdown()
+    expect(deleteNamespacedJob).toHaveBeenCalledTimes(1)
+    expect(deleteNamespacedJob).toHaveBeenCalledWith(expect.objectContaining({ name: 'conduit-run-run-unstarted' }))
+  })
+
+  it('shutdown enforces its deadline when createNamespacedJob never resolves', async () => {
+    batchApi.createNamespacedJob.mockImplementationOnce(() => new Promise(() => {}))
+    const config = resolveEksConfig({
+      CONDUIT_EKS_WORKER_IMAGE: 'conduit:test',
+      CONDUIT_SERVER_URL: 'wss://conduit.example.test/ws/worker',
+    })
+    const plane = { assignTo: vi.fn() } as unknown as WorkerControlPlane
+    const factory = new EksWorkerFactory(plane, config, batchApi as unknown as BatchV1Api, {
+      shutdownDeadlineMs: 40,
+    })
+
+    void factory.startRun(SPEC, { onEvent: () => {}, onExit: () => {} }).catch(() => {})
+    await vi.waitFor(() => expect(batchApi.createNamespacedJob).toHaveBeenCalledTimes(1))
+    await expect(factory.shutdown()).rejects.toThrow(/deadline/i)
+  })
 })

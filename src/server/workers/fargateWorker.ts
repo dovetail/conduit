@@ -369,6 +369,8 @@ export class FargateWorkerFactory implements WorkerFactory {
   private readonly active = new Map<string, string>()
   /** Runs whose worker has started execution; shutdown leaves these tasks running. */
   private readonly started = new Set<string>()
+  /** In-flight RunTask calls so shutdown waits and stops any task they return. */
+  private readonly launching = new Set<Promise<void>>()
   /** In-flight stop+verify promises, keyed by task ARN (idempotent). */
   private readonly stopping = new Map<string, Promise<void>>()
   private readonly stopAttempts: number
@@ -417,6 +419,18 @@ export class FargateWorkerFactory implements WorkerFactory {
     const { runId } = spec
     const workerId = `fargate-${runId}`
 
+    if (this.closed) {
+      throw markNotRetryable(
+        new Error(`Fargate worker factory is shutting down; refusing to start run ${runId}`)
+      )
+    }
+
+    let finishLaunch!: () => void
+    const launchDone = new Promise<void>((resolve) => {
+      finishLaunch = resolve
+    })
+    this.launching.add(launchDone)
+
     let taskArn: string
     try {
       const out = await this.ecs.send(new RunTaskCommand(buildFargateRunTaskInput(this.config, spec)))
@@ -430,15 +444,36 @@ export class FargateWorkerFactory implements WorkerFactory {
         )
       }
       taskArn = arn
+      // Register before signaling launchDone so shutdown() observes the task in
+      // active instead of racing past an empty launching set.
+      this.active.set(runId, taskArn)
     } catch (err) {
       throw new Error(
         `Failed to start Fargate task for run ${runId}: ` +
           (err instanceof Error ? err.message : String(err)),
         { cause: err }
       )
+    } finally {
+      this.launching.delete(launchDone)
+      finishLaunch()
     }
 
-    this.active.set(runId, taskArn)
+    if (this.closed) {
+      let teardownConfirmed = false
+      try {
+        await this.stopTask(taskArn, runId, 'factory shutdown')
+        teardownConfirmed = true
+      } catch (stopErr) {
+        console.error(
+          `[workers/fargate] Stop after shutdown during RunTask failed (run ${runId}):`,
+          stopErr
+        )
+      }
+      const shutdownErr = new Error(
+        `Fargate worker factory is shutting down; stopped task ${taskArn} for run ${runId}`
+      )
+      throw teardownConfirmed ? shutdownErr : markNotRetryable(shutdownErr)
+    }
 
     let exited = false
     let exitStatus = ''
@@ -838,16 +873,25 @@ export class FargateWorkerFactory implements WorkerFactory {
     const deadline = Date.now() + this.shutdownDeadlineMs
     this.shutdownDeadlineAt = deadline
     const unstarted = () => [...this.active.entries()].filter(([runId]) => !this.started.has(runId))
-    while (unstarted().length > 0) {
-      await Promise.allSettled(
-        unstarted().map(([runId, taskArn]) => this.stopTask(taskArn, runId, 'factory shutdown'))
-      )
-      const remaining = unstarted().length
-      if (remaining === 0) return
-      if (Date.now() >= deadline) {
-        throw new Error(`Failed to stop ${remaining} Fargate task(s) before shutdown deadline`)
+    while (this.launching.size > 0 || unstarted().length > 0) {
+      if (unstarted().length > 0) {
+        await Promise.allSettled(
+          unstarted().map(([runId, taskArn]) => this.stopTask(taskArn, runId, 'factory shutdown'))
+        )
       }
-      await sleep(this.stopBackoffMs)
+      if (this.launching.size === 0 && unstarted().length === 0) return
+      const remainingMs = deadline - Date.now()
+      if (remainingMs <= 0) {
+        throw new Error(
+          `Failed to stop ${unstarted().length} Fargate task(s) and drain ${this.launching.size} in-flight launch(es) before shutdown deadline`
+        )
+      }
+      const waitMs = unstarted().length > 0 ? Math.min(this.stopBackoffMs, remainingMs) : remainingMs
+      if (this.launching.size > 0) {
+        await waitWithTimeout(Promise.race([...this.launching]), waitMs)
+      } else {
+        await sleep(waitMs)
+      }
     }
   }
 }
@@ -901,4 +945,15 @@ function isTaskGone(err: unknown): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function waitWithTimeout(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms)
+    timer.unref()
+  })
+  return Promise.race([promise.then(() => undefined, () => undefined), timeout]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
 }

@@ -1462,6 +1462,58 @@ describe('FargateWorkerFactory', () => {
     expect(ecs.of('StopTaskCommand')).toEqual([])
   })
 
+  it('refuses startRun after shutdown without launching a task', async () => {
+    await factory.shutdown()
+    await expect(factory.startRun(SPEC, sink)).rejects.toThrow(/shutting down/i)
+    expect(ecs.of('RunTaskCommand')).toEqual([])
+  })
+
+  it('shutdown waits for an in-flight RunTask and stops the task it returns', async () => {
+    let finishRunTask!: (value: unknown) => void
+    const original = ecs.send.bind(ecs)
+    ecs.send = async (command) => {
+      if (command.constructor.name === 'RunTaskCommand') {
+        ecs.calls.push({ name: 'RunTaskCommand', input: (command.input ?? {}) as Record<string, unknown> })
+        return new Promise((resolve) => (finishRunTask = resolve))
+      }
+      return original(command)
+    }
+
+    const startP = factory.startRun(SPEC, sink)
+    await vi.waitFor(() => expect(finishRunTask).toBeDefined())
+
+    let shutdownDone = false
+    const shutdownP = factory.shutdown().then(() => { shutdownDone = true })
+    await settle(25)
+    expect(shutdownDone).toBe(false)
+
+    finishRunTask({ tasks: [{ taskArn: TASK_ARN }], failures: [] })
+    await expect(startP).rejects.toThrow(/shutting down/i)
+    await expect(shutdownP).resolves.toBeUndefined()
+    expect(cp.assignTo).not.toHaveBeenCalled()
+    expect(ecs.of('StopTaskCommand')).toHaveLength(1)
+    expect(ecs.of('StopTaskCommand')[0]).toMatchObject({ task: TASK_ARN })
+  })
+
+  it('shutdown enforces its deadline when an in-flight RunTask never resolves', async () => {
+    factory = new FargateWorkerFactory(cp.plane, baseConfig(), ecs as unknown as ECSClient, {
+      uncleanRetryMs: 0,
+      shutdownDeadlineMs: 40,
+    })
+    const original = ecs.send.bind(ecs)
+    ecs.send = async (command) => {
+      if (command.constructor.name === 'RunTaskCommand') {
+        ecs.calls.push({ name: 'RunTaskCommand', input: (command.input ?? {}) as Record<string, unknown> })
+        return new Promise(() => {})
+      }
+      return original(command)
+    }
+
+    void factory.startRun(SPEC, sink).catch(() => {})
+    await vi.waitFor(() => expect(ecs.of('RunTaskCommand')).toHaveLength(1))
+    await expect(factory.shutdown()).rejects.toThrow(/deadline/i)
+  })
+
   it('leaves the task running until the outcome is recorded, so the exit frame can be resent', async () => {
     const outcomes: Array<Promise<void>> = [Promise.reject(new Error('database is down'))]
     let recorded!: () => void
