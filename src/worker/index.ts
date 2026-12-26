@@ -90,6 +90,8 @@ const STALE_WORKSPACE_GRACE_MS = 6 * 60 * 60 * 1000 // 6h
 
 const factory = new LocalWorkerFactory()
 const handles = new Map<string, WorkerHandle>()
+/** Accepted runs whose CLI is not up yet: cloning, writing configs. */
+const preparing = new Set<string>()
 const deliveryQueues = new Map<string, ReliableDeliveryQueue>()
 const rejectedRuns = createRejectedRunLedger()
 const policy = createReconnectPolicy({
@@ -110,6 +112,17 @@ let acceptedAssignment = false
 
 function send(msg: WorkerToServerMessage, timeoutMs?: number): Promise<void> {
   return sendWsJson(ws, msg, timeoutMs)
+}
+
+/** Sent on an interval as the lease, and at once when a run is accepted so the
+ *  server knows its assignment arrived and a long clone is not a dead worker. */
+function sendHeartbeat(): Promise<void> {
+  return send({
+    type: 'worker:heartbeat',
+    workerId: WORKER_ID,
+    activeRunIds: [...handles.keys()],
+    preparingRunIds: [...preparing],
+  })
 }
 
 function commandExists(binary: string): boolean {
@@ -157,7 +170,7 @@ function cleanupAfterRun(runId: string, handle: WorkerHandle): void {
  *  are safe to delete. */
 function sweepStaleArtifacts(): void {
   const cutoff = Date.now() - STALE_WORKSPACE_GRACE_MS
-  const activeRunIds = new Set(handles.keys())
+  const activeRunIds = new Set([...handles.keys(), ...preparing])
   let entries: fs.Dirent[]
   try {
     entries = fs.readdirSync(os.tmpdir(), { withFileTypes: true })
@@ -208,6 +221,10 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
 
   const delivery = createReliableDeliveryQueue()
   deliveryQueues.set(runId, delivery)
+  preparing.add(runId)
+  void sendHeartbeat().catch(() => {
+    // The interval heartbeat repeats this; the reconnect hello does if the socket is gone.
+  })
 
   const events = createEventFlushQueue({
     runId,
@@ -238,6 +255,7 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
 
   try {
     const handle = await factory.startRun(spec, sink)
+    preparing.delete(runId)
     // A run:reject can land while the CLI was still being spawned; installing
     // through the ledger cancels such a handle instead of leaking the process.
     const installed = await installUnlessRejected(rejectedRuns, runId, handle, handles)
@@ -252,6 +270,7 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
   } catch (err) {
     // Prep failed (clone, config write, spawn args) — the factory rolled back
     // its partial work; tell the server so the run is marked failed.
+    preparing.delete(runId)
     console.error(`[worker] Failed to start run ${runId}:`, err)
     await recordLocalExit(events, delivery, {
       type: 'run:exit',
@@ -292,6 +311,7 @@ function applyResume(runId: string, sequence: number): void {
 async function applyReject(runId: string, reason: string): Promise<void> {
   console.warn(`[worker] run:reject ${runId}: ${reason}`)
   rejectedRuns.reject(runId)
+  preparing.delete(runId)
   const result = await rejectAssignedRun({ runId, handles, deliveryQueues })
   if (result.handle) {
     rejectedRuns.clear(runId)
@@ -369,6 +389,7 @@ function connect(): void {
       capabilities: caps,
       activeRunIds,
       pendingRunIds: pending,
+      preparingRunIds: [...preparing],
     }).catch((err) => {
       console.error('[worker] hello failed:', err)
       dropDeadSocket('Hello failed')
@@ -389,11 +410,7 @@ function connect(): void {
       pongTimer = setTimeout(() => {
         if (onPongTimeout(liveness) === 'dead') dropDeadSocket('Control-plane pong timed out')
       }, WORKER_PONG_TIMEOUT_MS)
-      void send({
-        type: 'worker:heartbeat',
-        workerId: WORKER_ID,
-        activeRunIds: [...handles.keys()],
-      }).catch(() => {
+      void sendHeartbeat().catch(() => {
         // A send timeout means the socket is not delivering. Swallowing it
         // left the worker silent until the server lease failed the run.
         dropDeadSocket('Heartbeat failed')

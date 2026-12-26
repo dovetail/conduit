@@ -14,12 +14,17 @@ import {
   WorkerControlPlane,
   resolveAssignTimeoutMs,
   resolveConnectTimeoutMs,
+  resolvePrepareTimeoutMs,
   type WorkerControlPlaneOptions,
   type RecoverRunResult,
 } from './workerControl'
 import type { RunSpec, WorkerHandle } from '../shared/worker'
 import type { ServerToWorkerMessage } from '../shared/workerControl'
-import { WORKER_MAX_EVENT_BATCH, WORKER_MAX_MESSAGE_BYTES } from '../shared/workerControl'
+import {
+  WORKER_MAX_EVENT_BATCH,
+  WORKER_MAX_MESSAGE_BYTES,
+  parseWorkerToServerMessage,
+} from '../shared/workerControl'
 import {
   appendSequencedEvents,
   openDeliveryLog,
@@ -27,6 +32,8 @@ import {
   type DeliveryLogWriter,
   type OpenDeliveryLog,
 } from './runDeliveryLog'
+
+import { DEFAULT_GIT_TIMEOUT_MS } from './gitOps'
 
 const TOKEN = 'test-worker-token'
 
@@ -110,6 +117,7 @@ function connectWorker(
     workerId?: string
     activeRunIds?: string[]
     pendingRunIds?: string[]
+    preparingRunIds?: string[]
   } = {}
 ): Promise<{ ws: WebSocket; next: (timeoutMs?: number) => Promise<ServerToWorkerMessage> }> {
   const before = ctx.controlPlane.connectedWorkerCount
@@ -151,6 +159,7 @@ function connectWorker(
           capabilities: { runners: ['claude'], version: 'test' },
           activeRunIds: opts.activeRunIds ?? [],
           pendingRunIds: opts.pendingRunIds ?? [],
+          preparingRunIds: opts.preparingRunIds,
         })
       )
       // Resolve only once the server has registered the worker, so tests can
@@ -877,6 +886,11 @@ describe('worker control timeouts from supplied env', () => {
   it('reads assign and connect timeouts from the supplied env, not import-time globals', () => {
     expect(resolveAssignTimeoutMs({ CONDUIT_WORKER_ASSIGN_TIMEOUT_MS: '1500' })).toBe(1_500)
     expect(resolveConnectTimeoutMs({ CONDUIT_WORKER_CONNECT_TIMEOUT_MS: '2000' })).toBe(2_000)
+    expect(resolvePrepareTimeoutMs({ CONDUIT_WORKER_PREPARE_TIMEOUT_MS: '2500' })).toBe(2_500)
+  })
+
+  it('allows preparation at least two full git clone timeouts', () => {
+    expect(resolvePrepareTimeoutMs({})).toBeGreaterThan(2 * DEFAULT_GIT_TIMEOUT_MS)
   })
 })
 
@@ -1844,4 +1858,107 @@ describe('WorkerControlPlane detach, rebind, and idempotent ACK', () => {
   })
 })
 
+describe('worker frames reporting preparing runs', () => {
+  it('parses preparingRunIds on hello and heartbeat, and accepts older workers without it', () => {
+    const heartbeat = { type: 'worker:heartbeat', workerId: 'w1', activeRunIds: [] }
+    expect(parseWorkerToServerMessage(JSON.stringify({ ...heartbeat, preparingRunIds: ['r1'] }))).toMatchObject({
+      ok: true,
+      message: { preparingRunIds: ['r1'] },
+    })
+    expect(parseWorkerToServerMessage(JSON.stringify(heartbeat))).toEqual({ ok: true, message: heartbeat })
+    expect(parseWorkerToServerMessage(JSON.stringify({ ...heartbeat, preparingRunIds: 'r1' }))).toEqual({
+      ok: false,
+      error: 'invalid',
+    })
+    const hello = {
+      type: 'worker:hello',
+      workerId: 'w1',
+      capabilities: { runners: ['claude'], version: '2' },
+      activeRunIds: [],
+      preparingRunIds: ['r1'],
+    }
+    expect(parseWorkerToServerMessage(JSON.stringify(hello))).toMatchObject({
+      ok: true,
+      message: { preparingRunIds: ['r1'] },
+    })
+  })
+})
 
+describe('WorkerControlPlane workspace preparation', () => {
+  let ctx: TestCtx
+  afterEach(async () => {
+    await ctx?.close()
+    delete process.env.CONDUIT_WORKER_TOKEN
+  })
+
+  type Worker = Awaited<ReturnType<typeof connectWorker>>
+
+  function reportPreparing(worker: Worker, runIds: string[] = [SPEC.runId]): void {
+    sendJson(worker.ws, {
+      type: 'worker:heartbeat',
+      workerId: 'w1',
+      activeRunIds: [],
+      preparingRunIds: runIds,
+    })
+  }
+
+  /** Assign SPEC to a fresh worker and record how the assignment settles. */
+  async function assignRun(): Promise<{
+    worker: Worker
+    events: string[]
+    exits: string[]
+    outcome: { handle?: WorkerHandle; error?: Error }
+    assignId: string
+  }> {
+    const worker = await connectWorker(ctx)
+    const events: string[] = []
+    const exits: string[] = []
+    const outcome: { handle?: WorkerHandle; error?: Error } = {}
+    void ctx.controlPlane
+      .assignTo('w1', SPEC, {
+        onEvent: (ev) => events.push(ev.text ?? ev.stream),
+        onExit: (status) => {
+          exits.push(status)
+        },
+      })
+      .then(
+        (handle) => (outcome.handle = handle),
+        (error: Error) => (outcome.error = error)
+      )
+    const assign = await worker.next()
+    if (assign.type !== 'run:assign') throw new Error(`expected run:assign, got ${assign.type}`)
+    return { worker, events, exits, outcome, assignId: assign.assignId }
+  }
+
+  it('outlives the assign timeout while the worker reports the run as preparing', async () => {
+    ctx = await startServer({ assignTimeoutMs: 80, prepareTimeoutMs: 5_000 })
+    const { worker, outcome, assignId } = await assignRun()
+    reportPreparing(worker)
+
+    await new Promise((r) => setTimeout(r, 200))
+    expect(outcome).toEqual({})
+
+    sendJson(worker.ws, { type: 'run:started', runId: SPEC.runId, sequence: 1, assignId, workspacePath: '/tmp/x' })
+    await vi.waitFor(() => expect(outcome.handle?.workspacePath).toBe('/tmp/x'))
+  })
+
+  it('still fails on the assign timeout when the worker only sends heartbeats that omit the run', async () => {
+    ctx = await startServer({ assignTimeoutMs: 80, prepareTimeoutMs: 5_000 })
+    const { worker, outcome } = await assignRun()
+    reportPreparing(worker, ['some-other-run'])
+    await vi.waitFor(() => expect(outcome.error?.message).toMatch(/did not start run run-1 within 80ms/))
+  })
+
+  it('caps preparation that never finishes, however often the worker reports it', async () => {
+    ctx = await startServer({ assignTimeoutMs: 50, prepareTimeoutMs: 200 })
+    const { worker, outcome } = await assignRun()
+    const beat = setInterval(() => reportPreparing(worker), 20)
+    try {
+      await vi.waitFor(() => expect(outcome.error?.message).toMatch(/did not finish preparing run run-1 within 200ms/))
+    } finally {
+      clearInterval(beat)
+    }
+    expect(await worker.next(500)).toEqual({ type: 'run:cancel', runId: SPEC.runId })
+    expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
+  })
+})

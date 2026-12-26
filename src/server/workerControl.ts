@@ -22,6 +22,7 @@ import type { ServerToWorkerMessage, WorkerCapabilities } from '../shared/worker
 import {
   WORKER_LEASE_MS,
   WORKER_MAX_MESSAGE_BYTES,
+  clampTimerDelayMs,
   parseWorkerToServerMessage,
   resolveWorkerReconnectTimeoutMs,
 } from '../shared/workerControl'
@@ -36,6 +37,11 @@ import {
 
 const DEFAULT_ASSIGN_TIMEOUT_MS = 120_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 600_000
+/**
+ * Preparation is mostly one git clone, which git itself gets ten minutes for.
+ * This leaves room for a clone that timed out and was retried.
+ */
+const DEFAULT_PREPARE_TIMEOUT_MS = 30 * 60_000
 
 /**
  * Reason sent with `run:reject`. Deliberately generic: a worker that reported a
@@ -59,12 +65,20 @@ const DEFAULT_SOCKET_PROBE_TIMEOUT_MS = 300
 
 function parsePositiveMs(raw: string | undefined, fallback: number): number {
   const n = Number(raw)
-  return Number.isFinite(n) && n > 0 ? n : fallback
+  return Number.isFinite(n) && n > 0 ? clampTimerDelayMs(n) : fallback
 }
 
-/** How long a run:assign waits for the worker's run:started before failing. */
+/**
+ * How long a run:assign waits for the worker to start the run, or to report
+ * that it is preparing it (see `resolvePrepareTimeoutMs`), before failing.
+ */
 export function resolveAssignTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   return parsePositiveMs(env.CONDUIT_WORKER_ASSIGN_TIMEOUT_MS, DEFAULT_ASSIGN_TIMEOUT_MS)
+}
+
+/** Longest a worker may keep reporting a run as preparing, measured from run:assign. */
+export function resolvePrepareTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  return parsePositiveMs(env.CONDUIT_WORKER_PREPARE_TIMEOUT_MS, DEFAULT_PREPARE_TIMEOUT_MS)
 }
 
 /** Default wait for a named worker to connect (Job/Task-per-run factories:
@@ -79,6 +93,8 @@ export const WORKER_CONNECT_TIMEOUT_MS = resolveConnectTimeoutMs()
 /** Optional constructor injection for timeouts and frame limits. */
 export interface WorkerControlPlaneOptions {
   assignTimeoutMs?: number
+  /** Total preparation budget once the worker reports the run as preparing. */
+  prepareTimeoutMs?: number
   connectTimeoutMs?: number
   maxMessageBytes?: number
   /** Lease window; tests inject a short value. Default `WORKER_LEASE_MS`. */
@@ -165,6 +181,9 @@ interface Assignment {
   mode: DeliveryMode
   workspacePath?: string
   started: boolean
+  /** The worker reported it accepted this run and is preparing its workspace. */
+  preparing: boolean
+  assignedAt: number
   /**
    * Highest contiguous sequence durably applied. Tracks the delivery log's
    * cursor for event frames and additionally advances past the terminal frame,
@@ -210,6 +229,7 @@ export class WorkerControlPlane {
   >()
   private leaseTimer: NodeJS.Timeout
   private readonly assignTimeoutMs: number
+  private readonly prepareTimeoutMs: number
   private readonly connectTimeoutMs: number
   private readonly maxMessageBytes: number
   private readonly leaseMs: number
@@ -233,6 +253,7 @@ export class WorkerControlPlane {
 
   constructor(options?: WorkerControlPlaneOptions) {
     this.assignTimeoutMs = options?.assignTimeoutMs ?? resolveAssignTimeoutMs()
+    this.prepareTimeoutMs = options?.prepareTimeoutMs ?? resolvePrepareTimeoutMs()
     this.connectTimeoutMs = options?.connectTimeoutMs ?? resolveConnectTimeoutMs()
     this.maxMessageBytes = options?.maxMessageBytes ?? WORKER_MAX_MESSAGE_BYTES
     this.leaseMs = options?.leaseMs ?? WORKER_LEASE_MS
@@ -370,6 +391,8 @@ export class WorkerControlPlane {
         recovered: false,
         mode: 'unset',
         started: false,
+        preparing: false,
+        assignedAt: Date.now(),
         durableSequence: log.cursor,
         log,
         settle: (handle) => {
@@ -383,18 +406,10 @@ export class WorkerControlPlane {
           this.runs.delete(runId)
           reject(err)
         },
-        timeout: setTimeout(() => {
-          const a = this.runs.get(runId)
-          if (a && !a.started && a.generation === assignment.generation) {
-            if (a.ws) this.ignoreNextStarted.add({ runId, generation: a.generation, ws: a.ws })
-            this.sendOn(a.ws, { type: 'run:cancel', runId })
-            a.fail(
-              new Error(
-                `Worker ${a.workerId} did not start run ${runId} within ${this.assignTimeoutMs}ms`
-              )
-            )
-          }
-        }, this.assignTimeoutMs),
+        timeout: setTimeout(
+          () => this.expireUnstarted(assignment, `did not start run ${runId} within ${this.assignTimeoutMs}ms`),
+          this.assignTimeoutMs
+        ),
       }
       this.runs.set(runId, assignment)
       this.sendOn(worker.ws, {
@@ -404,6 +419,35 @@ export class WorkerControlPlane {
         reconnectTimeoutMs: this.reconnectTimeoutMs,
       })
     })
+  }
+
+  /** Give up on a run whose worker never got it started, and tell the worker to drop it. */
+  private expireUnstarted(a: Assignment, reason: string): void {
+    const runId = a.spec.runId
+    if (this.runs.get(runId) !== a || a.started) return
+    if (a.ws) this.ignoreNextStarted.add({ runId, generation: a.generation, ws: a.ws })
+    this.sendOn(a.ws, { type: 'run:cancel', runId })
+    a.fail(new Error(`Worker ${a.workerId} ${reason}`))
+  }
+
+  /**
+   * The worker says it has these runs and is preparing their workspaces, so the
+   * assign timeout (which catches workers that never picked the run up) no
+   * longer applies. Lease expiry covers a worker that then goes silent; the
+   * preparation budget covers one that stays alive but never finishes.
+   */
+  private notePreparing(ws: WebSocket, runIds: string[]): void {
+    for (const runId of runIds) {
+      const a = this.ownedAssignment(runId, ws)
+      if (!a || a.started || a.preparing) continue
+      a.preparing = true
+      clearTimeout(a.timeout)
+      const budgetMs = Math.max(this.prepareTimeoutMs, this.assignTimeoutMs)
+      a.timeout = setTimeout(
+        () => this.expireUnstarted(a, `did not finish preparing run ${runId} within ${budgetMs}ms`),
+        Math.max(0, a.assignedAt + budgetMs - Date.now())
+      )
+    }
   }
 
   /** Open a run's durable delivery log. `cursor` omitted ⇒ derive it by scan. */
@@ -561,6 +605,7 @@ export class WorkerControlPlane {
             current.capabilities = msg.capabilities
             current.lastHeartbeat = Date.now()
             current.reportedRunIds = new Set(msg.activeRunIds)
+            this.notePreparing(ws, msg.preparingRunIds ?? [])
           }
           break
         }
@@ -623,6 +668,7 @@ export class WorkerControlPlane {
           break
         }
         await this.adoptPendingRuns(msg.workerId, ws, msg.pendingRunIds ?? [])
+        this.notePreparing(ws, msg.preparingRunIds ?? [])
         break
       }
       case 'worker:heartbeat': {
@@ -630,6 +676,7 @@ export class WorkerControlPlane {
         if (w && w.ws === ws) {
           w.lastHeartbeat = Date.now()
           w.reportedRunIds = new Set(msg.activeRunIds)
+          this.notePreparing(ws, msg.preparingRunIds ?? [])
         }
         break
       }
@@ -1100,6 +1147,8 @@ export class WorkerControlPlane {
       mode: 'sequenced',
       workspacePath: binding.handle.workspacePath,
       started: true,
+      preparing: false,
+      assignedAt: Date.now(),
       durableSequence: log.cursor,
       log,
       settle: () => {},

@@ -1,0 +1,157 @@
+/**
+ * Runs the real conduit-worker process against a real control plane, with stub
+ * `git` and `claude` binaries. The stub clone blocks until the test opens a
+ * gate, which holds the worker in workspace preparation for as long as needed.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { spawn, type ChildProcess } from 'child_process'
+import * as fs from 'fs'
+import http from 'http'
+import type { AddressInfo, Socket } from 'net'
+import * as os from 'os'
+import * as path from 'path'
+import { WorkerControlPlane, type WorkerControlPlaneOptions } from '../server/workerControl'
+import type { RunSpec, WorkerHandle } from '../shared/worker'
+
+const TOKEN = 'worker-process-test-token'
+const WORKER_ID = 'fargate-run'
+const RUN_ID = '11111111-2222-4333-8444-555555555555'
+const WAIT = { timeout: 15_000, interval: 20 }
+
+const SPEC: RunSpec = {
+  runId: RUN_ID,
+  agentId: 'agent-1',
+  runner: 'claude',
+  prompt: 'hello',
+  env: {},
+  mcpConfigContent: '{"mcpServers":{}}',
+  workspace: {
+    kind: 'repo-clone',
+    repo: {
+      url: 'https://example.invalid/monorepo.git',
+      defaultBranch: 'main',
+      authorName: 'Test',
+      authorEmail: 'test@example.invalid',
+    },
+  },
+}
+
+const GIT_STUB = `#!/bin/sh
+if [ "$1" = clone ]; then
+  touch "$GATES/cloning"
+  while [ ! -f "$GATES/clone-ok" ]; do sleep 0.02; done
+  exit 0
+fi
+exit 0
+`
+
+const CLAUDE_STUB = `#!/bin/sh
+if [ "$1" = --version ]; then exit 0; fi
+echo $$ > "$GATES/claude.pid"
+cat > /dev/null
+trap 'touch "$GATES/claude.terminated"; exit 143' TERM
+while [ ! -f "$GATES/claude-ok" ]; do sleep 0.02; done
+exit 0
+`
+
+describe('conduit-worker process', () => {
+  let dir: string
+  let gates: string
+  let server: http.Server
+  let plane: WorkerControlPlane
+  let worker: ChildProcess
+  let workerExit: Promise<number | null>
+  let output = ''
+  const sockets = new Set<Socket>()
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conduit-worker-process-'))
+    gates = path.join(dir, 'gates')
+    for (const sub of ['gates', 'bin', 'tmp', 'home', 'logs']) fs.mkdirSync(path.join(dir, sub))
+    fs.writeFileSync(path.join(dir, 'bin/git'), GIT_STUB, { mode: 0o755 })
+    fs.writeFileSync(path.join(dir, 'bin/claude'), CLAUDE_STUB, { mode: 0o755 })
+    output = ''
+    vi.stubEnv('CONDUIT_WORKER_TOKEN', TOKEN)
+  })
+
+  afterEach(async () => {
+    if (worker && worker.exitCode === null) worker.kill('SIGKILL')
+    // Unblock a stub clone that outlived the worker so it does not spin forever.
+    openGate('clone-ok')
+    openGate('claude-ok')
+    plane?.stop()
+    server?.closeAllConnections()
+    for (const s of sockets) s.destroy()
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()))
+    vi.unstubAllEnvs()
+    await new Promise((r) => setTimeout(r, 60))
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  const openGate = (name: string): void => fs.writeFileSync(path.join(gates, name), '')
+  const gateExists = (name: string): boolean => fs.existsSync(path.join(gates, name))
+  const waitForGate = (name: string): Promise<void> =>
+    vi.waitFor(() => expect(gateExists(name), `${name}; worker said:\n${output}`).toBe(true), WAIT)
+
+  async function start(options: WorkerControlPlaneOptions, oneShot = true): Promise<void> {
+    plane = new WorkerControlPlane({ logsDir: path.join(dir, 'logs'), ...options })
+    server = http.createServer()
+    server.on('upgrade', (req, socket, head) => {
+      sockets.add(socket as Socket)
+      plane.handleUpgrade(req, socket, head)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    worker = spawn(process.execPath, ['--import', 'tsx', path.resolve('src/worker/index.ts')], {
+      env: {
+        PATH: `${path.join(dir, 'bin')}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+        HOME: path.join(dir, 'home'),
+        TMPDIR: path.join(dir, 'tmp'),
+        GATES: gates,
+        CONDUIT_PROCESS_MODE: 'worker',
+        CONDUIT_SERVER_URL: `ws://127.0.0.1:${port}/ws/worker`,
+        CONDUIT_WORKER_TOKEN: TOKEN,
+        CONDUIT_WORKER_ID: WORKER_ID,
+        CONDUIT_WORKER_ONE_SHOT: String(oneShot),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    worker.stdout!.on('data', (d: Buffer) => (output += d))
+    worker.stderr!.on('data', (d: Buffer) => (output += d))
+    workerExit = new Promise((resolve) => worker.on('exit', (code) => resolve(code)))
+  }
+
+  function assign(): {
+    exits: string[]
+    outcome: { handle?: WorkerHandle; error?: Error }
+  } {
+    const exits: string[] = []
+    const outcome: { handle?: WorkerHandle; error?: Error } = {}
+    void plane
+      .assignTo(WORKER_ID, SPEC, {
+        onEvent: () => {},
+        onExit: (status) => {
+          exits.push(status)
+        },
+      })
+      .then(
+        (handle) => (outcome.handle = handle),
+        (error: Error) => (outcome.error = error)
+      )
+    return { exits, outcome }
+  }
+
+  it('keeps a slow clone alive past the assign timeout and completes the run', async () => {
+    await start({ assignTimeoutMs: 400 })
+    const { exits, outcome } = assign()
+    await waitForGate('cloning')
+    await new Promise((r) => setTimeout(r, 900))
+    expect(outcome).toEqual({})
+
+    openGate('clone-ok')
+    await vi.waitFor(() => expect(outcome.handle, output).toBeDefined(), WAIT)
+    openGate('claude-ok')
+    await vi.waitFor(() => expect(exits).toEqual(['completed']), WAIT)
+    expect(await workerExit).toBe(0)
+  }, 30_000)
+})
