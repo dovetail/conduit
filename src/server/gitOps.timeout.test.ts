@@ -74,25 +74,32 @@ describe('cloneRunWorkspace time budget', () => {
   })
 
   it('gives a clone that timed out only what is left of the budget', async () => {
+    const MIN = 60_000
+    const KILL_GRACE = 5_000 // these children never report their exit
     const startedAt = Date.now()
-    let failedAt = 0
-    let message = ''
-    void cloneRunWorkspace('https://example.com/a/b.git', workspace, 'main').catch((err: Error) => {
-      failedAt = Date.now()
-      message = err.message
-    })
+    const failure = cloneRunWorkspace('https://example.com/a/b.git', workspace, 'main').then(
+      () => undefined,
+      (err: Error) => ({ message: err.message, elapsedMs: Date.now() - startedAt })
+    )
 
-    // The directory reset between attempts is real I/O, so step the clock
-    // rather than jumping past it.
-    for (let i = 0; i < 20 * 60 && !failedAt; i++) {
-      await vi.advanceTimersByTimeAsync(1000)
-      await new Promise((resolve) => setImmediate(resolve))
-    }
-
+    await vi.advanceTimersByTimeAsync(10 * MIN + KILL_GRACE)
+    expect(children[0].killed).toBe(true)
+    // Clearing the directory is real I/O; the clock stands still until the
+    // pause before the retry is scheduled.
+    while (vi.getTimerCount() === 0) await new Promise((resolve) => setImmediate(resolve))
+    await vi.advanceTimersByTimeAsync(5_000)
     expect(children).toHaveLength(2)
-    expect(children.every((c) => c.killed)).toBe(true)
-    expect(message).toMatch(/timed out/)
-    expect((failedAt - startedAt) / 60_000).toBeGreaterThan(10)
-    expect((failedAt - startedAt) / 60_000).toBeLessThan(13.5)
+
+    const leftMs = 13 * MIN - (Date.now() - startedAt)
+    await vi.advanceTimersByTimeAsync(leftMs - 1)
+    expect(children[1].killed).toBe(false)
+    await vi.advanceTimersByTimeAsync(1 + KILL_GRACE)
+    expect(children[1].killed).toBe(true)
+
+    expect(await failure).toEqual({
+      message: expect.stringMatching(/timed out .*\(after 2 attempts\)/),
+      elapsedMs: 13 * MIN + KILL_GRACE,
+    })
+    expect(children).toHaveLength(2)
   })
 })
