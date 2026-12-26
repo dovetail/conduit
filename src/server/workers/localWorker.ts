@@ -18,6 +18,7 @@ import {
   resolveCursorResumeMaxAttempts,
   shouldResumeCursor,
 } from './cursorResume'
+import { preferAsOomVictim } from './oomPreference'
 import { assertVolumeHasSpace } from '../diskPressure'
 import { cliKillDiagnostic } from '../runFailure'
 import { memoryCapEnvEntry } from '../runnerMemory'
@@ -278,6 +279,7 @@ export class LocalWorkerFactory implements WorkerFactory {
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
       })
+      preferAsOomVictim(proc.pid)
 
       // Write prompt to stdin — avoids --mcp-config <configs...> greedily
       // consuming the prompt as an additional config path argument.

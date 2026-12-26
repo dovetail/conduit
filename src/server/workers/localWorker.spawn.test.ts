@@ -54,4 +54,20 @@ describe('LocalWorkerFactory CLI process', () => {
     expect(Date.now() - startedAt).toBeLessThan(3_000)
     expect(result.events.some((e) => e.kind === 'raw' && e.text?.includes('last words'))).toBe(true)
   })
+
+  it.runIf(process.platform === 'linux')(
+    'makes the CLI and what it spawns the preferred out-of-memory victims, not the worker',
+    async () => {
+      const own = () => Number(fs.readFileSync('/proc/self/oom_score_adj', 'utf8'))
+      const before = own()
+      await runCli(
+        'cat >/dev/null; cat /proc/self/oom_score_adj > "$OUT_DIR/child"; ' +
+          'sh -c \'sh -c "cat /proc/self/oom_score_adj" > "$OUT_DIR/grandchild"\''
+      )
+      const expected = Math.min(1000, before + 500)
+      expect(Number(fs.readFileSync(path.join(binDir, 'child'), 'utf8'))).toBe(expected)
+      expect(Number(fs.readFileSync(path.join(binDir, 'grandchild'), 'utf8'))).toBe(expected)
+      expect(own()).toBe(before)
+    }
+  )
 })
