@@ -477,6 +477,33 @@ describe('reconcileOrphanedRuns', () => {
     expect(runs.get(run.id)?.status).toBe('running')
     expect(publishRunResult).not.toHaveBeenCalled()
   })
+
+  it('retries failing an immediate orphan when the database rejects the first attempt', async () => {
+    const run = addRun({ id: 'immediate-retry', workerKind: 'local', workerId: undefined })
+    updateRunIfRunning.mockRejectedValueOnce(new Error('database is unavailable'))
+    await reconcile()
+
+    expect(runs.get(run.id)?.status).toBe('running')
+    expect(publishRunResult).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(runs.get(run.id)?.status).toBe('failed')
+    expect(publishRunResult).toHaveBeenCalledOnce()
+    expect(failedUpdatesFor(run.id)).toHaveLength(1)
+  })
+
+  it('stopOrphanReconciliation cancels pending immediate-orphan retries', async () => {
+    const run = addRun({ id: 'immediate-cancel', workerKind: 'local', workerId: undefined })
+    updateRunIfRunning.mockRejectedValueOnce(new Error('database is unavailable'))
+    await reconcile()
+    expect(runs.get(run.id)?.status).toBe('running')
+
+    stopOrphanReconciliation()
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    expect(runs.get(run.id)?.status).toBe('running')
+    expect(publishRunResult).not.toHaveBeenCalled()
+  })
 })
 
 describe('recoverRemoteRun', () => {

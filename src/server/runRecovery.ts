@@ -59,8 +59,16 @@ interface PendingExpiry {
   broadcast: BroadcastFn
 }
 
+interface PendingImmediateRetry {
+  timer: NodeJS.Timeout | undefined
+  run: ExecutionRun
+  text: string
+  broadcast: BroadcastFn
+}
+
 const recoveredBindings = new Map<string, RecoverableRunBinding>()
 const pendingExpiry = new Map<string, PendingExpiry>()
+const pendingImmediateRetries = new Map<string, PendingImmediateRetry>()
 let activeReconcile: OrphanReconcileHandle | null = null
 
 setReconnectingRunLookup((runId) => pendingExpiry.has(runId))
@@ -315,6 +323,35 @@ export async function recoverRemoteRun(
   }
 }
 
+function clearImmediateRetry(runId: string): void {
+  const entry = pendingImmediateRetries.get(runId)
+  if (!entry) return
+  clearTimeout(entry.timer)
+  pendingImmediateRetries.delete(runId)
+}
+
+function armImmediateRetry(entry: PendingImmediateRetry): void {
+  clearTimeout(entry.timer)
+  entry.timer = setTimeout(() => void retryImmediateOrphan(entry), EXPIRY_RETRY_MS)
+  entry.timer.unref()
+}
+
+async function retryImmediateOrphan(entry: PendingImmediateRetry): Promise<void> {
+  if (pendingImmediateRetries.get(entry.run.id) !== entry) return
+  try {
+    await failOrphanedRun(entry.run, entry.text, entry.broadcast)
+    if (pendingImmediateRetries.get(entry.run.id) === entry) {
+      pendingImmediateRetries.delete(entry.run.id)
+    }
+    clearTimeout(entry.timer)
+  } catch (err) {
+    console.error(`[server] Could not fail orphaned run ${entry.run.id}:`, err)
+    reporter.captureException(err, { tags: { component: 'server', op: 'orphanReconcile', runId: entry.run.id } })
+    if (pendingImmediateRetries.get(entry.run.id) !== entry) return
+    armImmediateRetry(entry)
+  }
+}
+
 export async function reconcileOrphanedRuns(
   opts: ReconcileOrphanedRunsOptions
 ): Promise<OrphanReconcileHandle> {
@@ -327,23 +364,30 @@ export async function reconcileOrphanedRuns(
     else immediate.push(run)
   }
 
+  const failedImmediate: ExecutionRun[] = []
   for (const run of immediate) {
+    const text = immediateFailMessage(run, recoverableKinds)
     try {
-      await failOrphanedRun(run, immediateFailMessage(run, recoverableKinds), opts.broadcast)
+      if (await failOrphanedRun(run, text, opts.broadcast)) {
+        failedImmediate.push(run)
+      }
     } catch (err) {
       console.error(`[server] Could not fail orphaned run ${run.id}:`, err)
       reporter.captureException(err, { tags: { component: 'server', op: 'orphanReconcile', runId: run.id } })
+      const entry: PendingImmediateRetry = { timer: undefined, run, text, broadcast: opts.broadcast }
+      pendingImmediateRetries.set(run.id, entry)
+      armImmediateRetry(entry)
     }
   }
-  if (immediate.length > 0) {
-    console.log(`[server] Marked ${immediate.length} orphaned run(s) as failed`)
+  if (failedImmediate.length > 0) {
+    console.log(`[server] Marked ${failedImmediate.length} orphaned run(s) as failed`)
     reporter.captureMessage(
-      `Marked ${immediate.length} orphaned run(s) as failed on startup — the previous Conduit ` +
+      `Marked ${failedImmediate.length} orphaned run(s) as failed on startup — the previous Conduit ` +
         `process exited mid-run (deploy, crash, OOM, or disk-pressure eviction).`,
       'warning',
       {
         tags: { component: 'server', op: 'orphanReconcile' },
-        extra: { count: immediate.length, runIds: immediate.map((r) => r.id) },
+        extra: { count: failedImmediate.length, runIds: failedImmediate.map((r) => r.id) },
       }
     )
   }
@@ -351,6 +395,7 @@ export async function reconcileOrphanedRuns(
   const handle: OrphanReconcileHandle = {
     stop() {
       for (const runId of [...pendingExpiry.keys()]) clearExpiry(runId)
+      for (const runId of [...pendingImmediateRetries.keys()]) clearImmediateRetry(runId)
       if (activeReconcile === handle) activeReconcile = null
     },
     adopted(runId: string) {
