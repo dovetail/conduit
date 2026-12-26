@@ -569,6 +569,12 @@ export class WorkerControlPlane {
     this.sendOn(a.ws, { type: 'run:cancel', runId })
   }
 
+  /** Handle for a run this process holds, including one adopted after a restart. */
+  handleFor(runId: string): WorkerHandle | undefined {
+    const a = this.runs.get(runId)
+    return a && this.buildHandle(runId, a)
+  }
+
   private buildHandle(runId: string, assignment: Assignment): WorkerHandle {
     return {
       runId,
