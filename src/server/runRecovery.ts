@@ -10,7 +10,7 @@ import type { ExecutionRun, RunnerType, RunStatus } from '../shared/types'
 import type { WorkerHandle } from '../shared/worker'
 import type { RecoverableRunBinding, RecoverRunResult } from './workerControl'
 import { peekWorkerControlPlane } from './workerControl'
-import { getRun, getOrphanedRuns } from '../main/db/queries/runs'
+import { getRun, getOrphanedRuns, getRunCredentialSources } from '../main/db/queries/runs'
 import { getAgent } from '../main/db/queries/agents'
 import { readHighestContiguousSequence } from './runDeliveryLog'
 import {
@@ -18,7 +18,10 @@ import {
   failOrphanedRun,
   getActiveRunIds,
   setReconnectingRunLookup,
+  startMcpAuthRefresh,
+  startRepoTokenRefresh,
   type BroadcastFn,
+  type RunOrchestration,
 } from './runner'
 import { reporter } from './observability'
 
@@ -172,6 +175,31 @@ async function expireUnadopted(pending: PendingExpiry): Promise<void> {
   }
 }
 
+/**
+ * Keep an adopted run's credentials current. The process that launched it took
+ * its timers with it, and how old the worker's tokens are is unknown, so both
+ * kinds are renewed immediately.
+ */
+async function resumeCredentialRefresh(
+  runId: string,
+  handle: WorkerHandle,
+  orch: Pick<RunOrchestration, 'emitSystemMessage' | 'onFinalized'>
+): Promise<void> {
+  try {
+    const sources = await getRunCredentialSources(runId)
+    if (!sources) return
+    if (sources.repo) void startRepoTokenRefresh(runId, sources.repo, handle, orch)()
+    if (sources.mcpServers.length > 0) {
+      // An empty value differs from every token, so each one is sent.
+      const servers = sources.mcpServers.map((s) => ({ ...s, authorization: '' }))
+      void startMcpAuthRefresh(runId, servers, handle, orch)()
+    }
+  } catch (err) {
+    console.error(`[server] Could not resume credential refresh for run ${runId}:`, err)
+    reporter.captureException(err, { tags: { component: 'server', op: 'resumeCredentialRefresh', runId } })
+  }
+}
+
 async function bindRecoveredRun(
   run: ExecutionRun,
   broadcast: BroadcastFn
@@ -196,7 +224,14 @@ async function bindRecoveredRun(
     cancel: async () => {
       peekWorkerControlPlane()?.requestCancel(run.id)
     },
+    updateRepoToken: async (token) => {
+      await peekWorkerControlPlane()?.handleFor(run.id)?.updateRepoToken?.(token)
+    },
+    updateMcpAuth: async (auth) => {
+      await peekWorkerControlPlane()?.handleFor(run.id)?.updateMcpAuth?.(auth)
+    },
   }
+  let refreshing = false
 
   const sink = {
     ...orch.sink,
@@ -216,6 +251,9 @@ async function bindRecoveredRun(
       orch.register(handle)
       recoveredBindings.set(run.id, binding)
       clearExpiry(run.id)
+      if (refreshing) return
+      refreshing = true
+      void resumeCredentialRefresh(run.id, handle, orch)
     },
     onAbandoned: () => {
       orch.abort()

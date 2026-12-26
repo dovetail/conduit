@@ -58,6 +58,7 @@ vi.mock('../main/db/queries/runs', () => ({
   updateRun: (id: string, data: Partial<ExecutionRun>) => updateRun(id, data),
   updateRunIfRunning: (id: string, data: Partial<ExecutionRun>) => updateRunIfRunning(id, data),
   getOrphanedRuns: () => getOrphanedRuns(),
+  getRunCredentialSources: async () => null,
   createRun: vi.fn(),
   getRunningRunForAgent: vi.fn(),
   listRuns: vi.fn(),

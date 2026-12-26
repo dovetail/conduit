@@ -1,7 +1,19 @@
 import { and, eq, desc, gte, inArray } from 'drizzle-orm'
 import { getDb } from '../index'
 import { runs } from '../schema'
-import type { ExecutionRun, RunStatus, RunUsage, TriggerContext } from '../../../shared/types'
+import type { ExecutionRun, Repository, RunStatus, RunUsage, TriggerContext } from '../../../shared/types'
+import type { RunMcpOAuthServer } from '../../utils/mcp'
+
+/**
+ * Where a run's expiring credentials come from, as resolved at launch; never the
+ * credentials themselves. Kept on the run because its agent, repository or MCP
+ * servers can be edited while it executes, and sources derived from those later
+ * could send a token to a server the run was not launched against.
+ */
+export interface RunCredentialSources {
+  repo?: Pick<Repository, 'id' | 'url' | 'authMethod'>
+  mcpServers: Array<Omit<RunMcpOAuthServer, 'authorization'>>
+}
 
 export function parseUsage(raw: string | null): RunUsage | undefined {
   if (!raw) return undefined
@@ -162,4 +174,15 @@ export async function getOrphanedRuns(): Promise<ExecutionRun[]> {
     .from(runs)
     .where(eq(runs.status, 'running'))
   return rows.map(rowToExecutionRun)
+}
+
+export async function saveRunCredentialSources(id: string, sources: RunCredentialSources): Promise<void> {
+  await getDb().update(runs).set({ credentialSources: JSON.stringify(sources) }).where(eq(runs.id, id))
+}
+
+/** Null for runs with nothing to refresh, and for those started before this was recorded. */
+export async function getRunCredentialSources(id: string): Promise<RunCredentialSources | null> {
+  const rows = await getDb().select({ raw: runs.credentialSources }).from(runs).where(eq(runs.id, id))
+  const raw = rows[0]?.raw
+  return raw ? (JSON.parse(raw) as RunCredentialSources) : null
 }

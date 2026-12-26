@@ -4,7 +4,14 @@ import type { AgentConfig, ExecutionRun, RunEvent, RunEventInit, RunUsage, Trigg
 import type { RunSpec, WorkspaceSpec, WorkerEventSink, WorkerHandle } from '../shared/worker'
 import { summarizeEvent } from '../shared/runEvents'
 import { formatRunMetering, mergeRunUsage } from '../shared/usage'
-import { createRun, getRun, updateRun, updateRunIfRunning, getRunningRunForAgent } from '../main/db/queries/runs'
+import {
+  createRun,
+  getRun,
+  updateRun,
+  updateRunIfRunning,
+  getRunningRunForAgent,
+  saveRunCredentialSources,
+} from '../main/db/queries/runs'
 import { getAgent } from '../main/db/queries/agents'
 import { getRepository } from '../main/db/queries/repositories'
 import { resolveRunnerCredential } from '../main/db/queries/agentCredentials'
@@ -718,12 +725,16 @@ export function createRunOrchestration(opts: {
   }
 }
 
-/** GitHub App installation tokens last an hour; replace them well before that. */
-export const REPO_TOKEN_REFRESH_MS = 45 * 60_000
+/**
+ * GitHub App installation tokens last an hour. A refresh is lost when the worker
+ * is disconnected at that moment, so there is room for several per token.
+ */
+export const REPO_TOKEN_REFRESH_MS = 15 * 60_000
 
 /**
  * Periodically mint a fresh repo token and hand it to the worker, so `git push`
  * and `gh` keep working in runs that outlive the token they started with.
+ * Returns the refresh, for a caller that cannot wait for the first interval.
  */
 export function startRepoTokenRefresh(
   runId: string,
@@ -731,7 +742,7 @@ export function startRepoTokenRefresh(
   handle: WorkerHandle,
   orch: Pick<RunOrchestration, 'emitSystemMessage' | 'onFinalized'>,
   intervalMs = REPO_TOKEN_REFRESH_MS
-): void {
+): () => Promise<void> {
   const refresh = async (): Promise<void> => {
     try {
       const { token, error } = await resolvePushCredential(repo)
@@ -751,11 +762,12 @@ export function startRepoTokenRefresh(
   const timer = setInterval(() => void refresh(), intervalMs)
   timer.unref?.()
   orch.onFinalized(() => clearInterval(timer))
+  return refresh
 }
 
 /**
  * Keep a run's OAuth MCP bearers current: re-resolve them (renewing any near
- * expiry) and hand the worker only the values that changed.
+ * expiry) and hand the worker only the values that changed. Returns the refresh.
  */
 export function startMcpAuthRefresh(
   runId: string,
@@ -763,7 +775,7 @@ export function startMcpAuthRefresh(
   handle: WorkerHandle,
   orch: Pick<RunOrchestration, 'emitSystemMessage' | 'onFinalized'>,
   intervalMs = RUN_MCP_REFRESH_INTERVAL_MS
-): void {
+): () => Promise<void> {
   const sent = new Map(servers.map((s) => [s.key, s.authorization]))
   let warned = false
   const refresh = async (): Promise<void> => {
@@ -789,6 +801,7 @@ export function startMcpAuthRefresh(
   const timer = setInterval(() => void refresh(), intervalMs)
   timer.unref?.()
   orch.onFinalized(() => clearInterval(timer))
+  return refresh
 }
 
 export interface StartRunOptions {
@@ -997,6 +1010,23 @@ async function startClaimedRun(
     throw err
   }
 
+  const repoToRefresh = pushToken ? refreshableRepo : undefined
+  if (factory.kind !== 'local' && (repoToRefresh || mcpOAuthServers.length > 0)) {
+    try {
+      await saveRunCredentialSources(runId, {
+        repo: repoToRefresh && {
+          id: repoToRefresh.id,
+          url: repoToRefresh.url,
+          authMethod: repoToRefresh.authMethod,
+        },
+        mcpServers: mcpOAuthServers.map(({ key, url, owner }) => ({ key, url, owner })),
+      })
+    } catch (err) {
+      // Only matters if the server restarts during this run.
+      reporter.captureException(err, { tags: { component: 'runner', op: 'saveCredentialSources', runId } })
+    }
+  }
+
   /** Close a run stopped before it attached. stopRun normally saved the status
    *  already; this saves it when that write failed. */
   const finishStopped = async (): Promise<void> => {
@@ -1046,8 +1076,8 @@ async function startClaimedRun(
         return (await getRun(runId)) ?? run
       }
 
-      if (refreshableRepo && pushToken && handle.updateRepoToken) {
-        startRepoTokenRefresh(runId, refreshableRepo, handle, orch)
+      if (repoToRefresh && handle.updateRepoToken) {
+        startRepoTokenRefresh(runId, repoToRefresh, handle, orch)
       }
       if (mcpOAuthServers.length && handle.updateMcpAuth) {
         startMcpAuthRefresh(runId, mcpOAuthServers, handle, orch)

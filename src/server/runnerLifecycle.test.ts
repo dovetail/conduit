@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   /** Thrown by the next status writes, oldest first. */
   statusWriteErrors: [] as Error[],
   updateRun: vi.fn(),
+  saveRunCredentialSources: vi.fn(),
   getRepository: vi.fn(),
   resolveRepoAuthSafe: vi.fn(),
   buildRunMcpConfig: vi.fn(),
@@ -42,7 +43,7 @@ vi.mock('../main/db/queries/runs', () => ({
   },
   getRunningRunForAgent: async (agentId: string) =>
     [...mocks.rows.values()].find((r) => r.agentId === agentId && r.status === 'running') ?? null,
-  saveRunCredentialSources: async () => {},
+  saveRunCredentialSources: (...args: unknown[]) => mocks.saveRunCredentialSources(...args),
 }))
 
 vi.mock('../main/db/queries/agents', () => ({
@@ -382,6 +383,39 @@ describe('a run that attached', () => {
     expect(run).toMatchObject({ status: 'running', workerId: `worker-${run.id}` })
     expect(mocks.rows.get(run.id)!.status).toBe('running')
     expect(mocks.publishRunResult).not.toHaveBeenCalled()
+    expect(mocks.captureException).toHaveBeenCalledOnce()
+  })
+})
+
+describe('credential sources', () => {
+  const REPO = { id: 'repo-1', url: 'https://github.com/a/b.git', authMethod: 'githubapp' }
+  const SERVER = { key: 'bk', url: 'https://mcp.example.com', owner: 'u1' }
+
+  beforeEach(() => {
+    mocks.getRepository.mockResolvedValue({ ...REPO, name: 'b', clonePath: '/tmp/b.git', defaultBranch: 'main', syncStatus: 'ready' })
+    mocks.buildRunMcpConfig.mockResolvedValue({
+      content: '{}',
+      oauthServers: [{ ...SERVER, authorization: 'Bearer secret' }],
+    })
+  })
+
+  it('are recorded without secrets, so a restarted server can keep refreshing them', async () => {
+    const run = await startRunServer('agent-repo-sources', broadcast)
+    expect(mocks.saveRunCredentialSources).toHaveBeenCalledExactlyOnceWith(run.id, {
+      repo: REPO,
+      mcpServers: [SERVER],
+    })
+  })
+
+  it('are not recorded for a local run, which cannot outlive the server', async () => {
+    mocks.factoryKind = 'local'
+    await startRunServer('agent-repo-local', broadcast)
+    expect(mocks.saveRunCredentialSources).not.toHaveBeenCalled()
+  })
+
+  it('do not fail the run when they cannot be saved', async () => {
+    mocks.saveRunCredentialSources.mockRejectedValueOnce(new Error('database is unavailable'))
+    await expect(startRunServer('agent-repo-unsaved', broadcast)).resolves.toMatchObject({ status: 'running' })
     expect(mocks.captureException).toHaveBeenCalledOnce()
   })
 })
