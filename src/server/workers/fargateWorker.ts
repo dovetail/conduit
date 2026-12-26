@@ -17,6 +17,10 @@
  * warns once instead of paging or retrying StopTask. A task that stays
  * RUNNING (stop never accepted) is retried, then reported once.
  *
+ * While runs execute, one shared poll describes all of their tasks. A task
+ * whose worker container is gone fails its run with the ECS stop reason and
+ * exit code, which nothing else records: the control plane only sees silence.
+ *
  * CONDUIT_WORKER_TOKEN: prefer baking it into the task definition as a
  * Secrets Manager secret (task def `secrets`), so it never appears in
  * DescribeTask output. CONDUIT_FARGATE_WORKER_TOKEN is available as a plain
@@ -38,7 +42,8 @@
  * CONDUIT_FARGATE_ASSIGN_PUBLIC_IP (default "ENABLED" — needed for the task to
  * reach the internet without NAT), CONDUIT_FARGATE_PLATFORM_VERSION,
  * CONDUIT_WORKER_CONNECT_TIMEOUT_MS (default 600000),
- * CONDUIT_WORKER_ASSIGN_TIMEOUT_MS (default 120000).
+ * CONDUIT_WORKER_ASSIGN_TIMEOUT_MS (default 120000),
+ * CONDUIT_FARGATE_TASK_POLL_INTERVAL_MS (default 15000).
  *
  * E2E-only: CONDUIT_FARGATE_E2E_FAKE_ECS may point at a module under e2e/
  * that exports createFakeEcsClient(). Requires CONDUIT_E2E=1 and is forbidden
@@ -114,8 +119,29 @@ const UNCLEAN_RETRY_MS = 30_000
 const SHUTDOWN_DEADLINE_MS = 8_000
 const WATCH_INITIAL_DELAY_MS = 25
 const BACKOFF_CAP_MS = 2_000
+
+/**
+ * How often running tasks are described. One call covers up to
+ * {@link DESCRIBE_TASKS_MAX} runs, far below the ECS request quota, and it
+ * still beats the 75s worker lease.
+ */
+export const TASK_POLL_INTERVAL_MS = 15_000
+/** Ceiling for the poll interval while DescribeTasks keeps failing. */
+const TASK_POLL_MAX_BACKOFF_MS = 120_000
+/** A DescribeTasks call that never answers must not end the watch. */
+const TASK_POLL_REQUEST_TIMEOUT_MS = 30_000
+/** DescribeTasks accepts at most this many tasks per call. */
+const DESCRIBE_TASKS_MAX = 100
+/** Consecutive failed polls before the outage is reported (once). */
+const TASK_POLL_REPORT_AFTER = 3
 /** Added to the delivery window before an undelivered exit stops its task. */
 const FINALIZE_GRACE_MS = 60_000
+
+/** What this factory needs from the control plane. */
+export type FargateControlPlane = Pick<WorkerControlPlane, 'assignTo' | 'cancelAssignTo'> & {
+  /** Fail whatever the worker still owes. No-op once its terminal frame arrived. */
+  workerTerminated(workerId: string, reason: string): void
+}
 
 /** Test-visible stop/verify policy. Production uses the constants above. */
 export interface FargateStopPolicy {
@@ -180,6 +206,49 @@ export function describeStoppedContainers(
   return parts.join('; ')
 }
 
+/** Stops somebody asked for: exit 137 there is the SIGKILL after stopTimeout. */
+const REQUESTED_STOP_CODES = new Set([
+  'UserInitiated',
+  'ServiceSchedulerInitiated',
+  'SpotInterruption',
+  'TerminationNotice',
+])
+
+/**
+ * True once the worker process can no longer report anything. The container is
+ * checked as well as the task because a task sits in DEPROVISIONING for minutes
+ * after its container exited. A task that is merely being stopped does not
+ * count: its worker may still be delivering inside the SIGTERM grace.
+ */
+export function isWorkerContainerGone(
+  task: Pick<Task, 'lastStatus' | 'containers'>,
+  containerName: string
+): boolean {
+  if (task.lastStatus === 'STOPPED') return true
+  return (task.containers ?? []).some((c) => c.name === containerName && c.lastStatus === 'STOPPED')
+}
+
+/**
+ * Why a running worker's task died, phrased to follow "Worker <id> ". The cause
+ * comes first because run history keeps only the start of the line.
+ */
+export function describeTaskDeath(
+  task: Pick<Task, 'containers' | 'stopCode' | 'stoppedReason'>,
+  containerName: string,
+  memoryMib: string
+): string {
+  const worker = (task.containers ?? []).find((c) => c.name === containerName)
+  const oomReported = /OutOfMemory/i.test(`${worker?.reason ?? ''} ${task.stoppedReason ?? ''}`)
+  const killed = worker?.exitCode === 137 && !REQUESTED_STOP_CODES.has(task.stopCode ?? '')
+  const facts = [describeStoppedContainers(task), task.stoppedReason?.trim()].filter(Boolean).join('; ')
+  const cause = facts || 'ECS recorded no reason'
+  if (!oomReported && !killed) return `stopped mid-run: ${cause}`
+  return (
+    `stopped mid-run, ${oomReported ? 'out of memory' : 'likely out of memory'}: ${cause}. ` +
+    `The task had ${memoryMib} MiB; raise the agent's workerMemoryMib or have it run less in parallel`
+  )
+}
+
 function formatTaskStatus(task: TaskStopSnapshot | undefined): string {
   if (!task) return 'missing'
   const last = task.lastStatus ?? 'unknown'
@@ -200,6 +269,8 @@ export interface FargateWorkerConfig {
   workerToken?: string
   connectTimeoutMs: number
   assignTimeoutMs?: number
+  /** Interval between checks on running tasks. Defaults to {@link TASK_POLL_INTERVAL_MS}. */
+  taskPollIntervalMs?: number
   roleArn?: string
 }
 
@@ -214,6 +285,11 @@ export function buildFargateEcsClientConfig(config: FargateWorkerConfig): ECSCli
       },
     }),
   }
+}
+
+function resolveTaskPollIntervalMs(env: NodeJS.ProcessEnv): number {
+  const n = Number(env.CONDUIT_FARGATE_TASK_POLL_INTERVAL_MS)
+  return Number.isFinite(n) && n > 0 ? n : TASK_POLL_INTERVAL_MS
 }
 
 export function resolveFargateConfig(env: NodeJS.ProcessEnv = process.env): FargateWorkerConfig {
@@ -240,6 +316,7 @@ export function resolveFargateConfig(env: NodeJS.ProcessEnv = process.env): Farg
     workerToken: env.CONDUIT_FARGATE_WORKER_TOKEN?.trim() || undefined,
     connectTimeoutMs: resolveConnectTimeoutMs(env),
     assignTimeoutMs: resolveAssignTimeoutMs(env),
+    taskPollIntervalMs: resolveTaskPollIntervalMs(env),
     roleArn: env.CONDUIT_FARGATE_ROLE_ARN?.trim() || undefined,
   }
 }
@@ -279,6 +356,12 @@ export function buildFargateRunTaskInput(config: FargateWorkerConfig, spec: RunS
   }
 }
 
+interface WatchedTask {
+  runId: string
+  workerId: string
+  memoryMib: string
+}
+
 export class FargateWorkerFactory implements WorkerFactory {
   readonly kind = 'fargate'
   private readonly ecs: ECSClient
@@ -302,9 +385,15 @@ export class FargateWorkerFactory implements WorkerFactory {
   private shutdownDeadlineAt?: number
   private uncleanTimer?: NodeJS.Timeout
   private readonly finalizeDeadlineMs: number
+  /** Tasks of runs in progress, keyed by ARN. */
+  private readonly watched = new Map<string, WatchedTask>()
+  private watchTimer?: NodeJS.Timeout
+  private polling = false
+  private failedPolls = 0
+  private closed = false
 
   constructor(
-    private controlPlane: WorkerControlPlane,
+    private controlPlane: FargateControlPlane,
     private config: FargateWorkerConfig,
     ecs?: ECSClient,
     stopPolicy?: FargateStopPolicy
@@ -351,6 +440,7 @@ export class FargateWorkerFactory implements WorkerFactory {
 
     this.active.set(runId, taskArn)
 
+    let exited = false
     let exitStatus = ''
     // Stopping the task kills the worker, which until the outcome is recorded
     // holds the only copy of the terminal frame the server may ask for again.
@@ -364,7 +454,9 @@ export class FargateWorkerFactory implements WorkerFactory {
       onDurableEvent: sink.onDurableEvent ? (ev) => sink.onDurableEvent!(ev) : undefined,
       onError: (err) => sink.onError?.(err),
       onExit: (status, exitCode) => {
+        exited = true
         exitStatus = status
+        this.unwatchTask(taskArn)
         const result = sink.onExit(status, exitCode)
         stopWhenRecorded(result)
         return result
@@ -373,10 +465,17 @@ export class FargateWorkerFactory implements WorkerFactory {
 
     try {
       const handle = await this.assignWhenConnected(workerId, spec, wrappedSink, taskArn, runId)
-      if (this.active.has(runId) && !this.stopping.has(taskArn)) this.started.add(runId)
+      if (this.active.has(runId) && !this.stopping.has(taskArn)) {
+        this.started.add(runId)
+        if (!exited) {
+          const { memory } = resolveFargateTaskSize(spec.workerMemoryMib)
+          this.watchTask(taskArn, { runId, workerId, memoryMib: memory })
+        }
+      }
       return {
         ...handle,
         cancel: async () => {
+          this.unwatchTask(taskArn)
           await handle.cancel()
           await this.stopTask(taskArn, runId, 'run cancelled')
         },
@@ -450,6 +549,94 @@ export class FargateWorkerFactory implements WorkerFactory {
       const error = err instanceof Error ? err : new Error(String(err))
       this.controlPlane.cancelAssignTo(workerId, error)
       throw error
+    }
+  }
+
+  private watchTask(taskArn: string, task: WatchedTask): void {
+    if (this.closed) return
+    this.watched.set(taskArn, task)
+    this.schedulePoll()
+  }
+
+  private unwatchTask(taskArn: string): void {
+    this.watched.delete(taskArn)
+    if (this.watched.size === 0) this.cancelPoll()
+  }
+
+  private cancelPoll(): void {
+    if (this.watchTimer) clearTimeout(this.watchTimer)
+    this.watchTimer = undefined
+  }
+
+  private schedulePoll(): void {
+    if (this.closed || this.polling || this.watchTimer || this.watched.size === 0) return
+    const base = this.config.taskPollIntervalMs ?? TASK_POLL_INTERVAL_MS
+    const delay = Math.min(base * 2 ** Math.min(this.failedPolls, 10), Math.max(base, TASK_POLL_MAX_BACKOFF_MS))
+    this.watchTimer = setTimeout(() => {
+      this.watchTimer = undefined
+      void this.pollWatchedTasks()
+    }, delay)
+    this.watchTimer.unref()
+  }
+
+  private async pollWatchedTasks(): Promise<void> {
+    this.polling = true
+    const arns = [...this.watched.keys()]
+    let error: unknown
+    for (let i = 0; i < arns.length && !this.closed; i += DESCRIBE_TASKS_MAX) {
+      try {
+        const out = await this.ecs.send(
+          new DescribeTasksCommand({
+            cluster: this.config.cluster,
+            tasks: arns.slice(i, i + DESCRIBE_TASKS_MAX),
+          }),
+          { abortSignal: AbortSignal.timeout(TASK_POLL_REQUEST_TIMEOUT_MS) }
+        )
+        // A task ECS cannot find (`failures`, reason MISSING) proves nothing:
+        // stopped tasks stay describable for about an hour, so a real death is
+        // seen as STOPPED first. The worker lease still covers the run.
+        for (const task of out.tasks ?? []) this.checkWatchedTask(task)
+      } catch (err) {
+        error = err
+      }
+    }
+    this.polling = false
+    this.notePollOutcome(error)
+    this.schedulePoll()
+  }
+
+  /** DescribeTasks being unavailable says nothing about the runs, so it only slows the poll. */
+  private notePollOutcome(error: unknown): void {
+    if (error === undefined) {
+      this.failedPolls = 0
+      return
+    }
+    this.failedPolls += 1
+    if (this.closed) return
+    console.warn(
+      `[workers/fargate] Could not check running tasks (${this.failedPolls} in a row):`,
+      error instanceof Error ? error.message : error
+    )
+    if (this.failedPolls === TASK_POLL_REPORT_AFTER) {
+      reporter.captureException(error, { tags: { component: 'workers/fargate', op: 'pollTasks' } })
+    }
+  }
+
+  private checkWatchedTask(task: Task): void {
+    const taskArn = task.taskArn
+    if (!taskArn || this.closed) return
+    const watched = this.watched.get(taskArn)
+    if (!watched || !isWorkerContainerGone(task, this.config.containerName)) return
+    this.unwatchTask(taskArn)
+    if (task.lastStatus === 'STOPPED') this.forgetStopped(watched.runId, taskArn)
+    const reason = describeTaskDeath(task, this.config.containerName, watched.memoryMib)
+    console.warn(`[workers/fargate] Task ${taskArn} (run ${watched.runId}) ${reason}`)
+    try {
+      this.controlPlane.workerTerminated(watched.workerId, reason)
+    } catch (err) {
+      reporter.captureException(err, {
+        tags: { component: 'workers/fargate', op: 'workerTerminated', runId: watched.runId },
+      })
     }
   }
 
@@ -639,6 +826,9 @@ export class FargateWorkerFactory implements WorkerFactory {
    * adopts the run, and the task exits on its own once the run is delivered.
    */
   async shutdown(): Promise<void> {
+    this.closed = true
+    this.watched.clear()
+    this.cancelPoll()
     if (this.uncleanTimer) {
       clearInterval(this.uncleanTimer)
       this.uncleanTimer = undefined

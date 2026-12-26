@@ -6,7 +6,6 @@ import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import type { ECSClient } from '@aws-sdk/client-ecs'
 import type { RunSpec, WorkerEventSink, WorkerHandle } from '../../shared/worker'
-import type { WorkerControlPlane } from '../workerControl'
 import {
   FARGATE_DEFAULT_STOP_TIMEOUT_MS,
   FARGATE_WORKER_CPU,
@@ -19,8 +18,11 @@ import {
   isAllowlistedE2eModule,
   resolveFargateConfig,
   describeStoppedContainers,
+  describeTaskDeath,
+  isWorkerContainerGone,
   stopWaitVerdict,
   tryLoadE2eFakeEcsClient,
+  type FargateControlPlane,
   type FargateWorkerConfig,
 } from './fargateWorker'
 import { reporter } from '../observability'
@@ -86,12 +88,13 @@ class FakeEcs {
 
 function fakeControlPlane(
   over: {
-    assignTo?: WorkerControlPlane['assignTo']
+    assignTo?: FargateControlPlane['assignTo']
   } = {}
 ): {
-  plane: WorkerControlPlane
+  plane: FargateControlPlane
   assignTo: ReturnType<typeof vi.fn>
   cancelAssignTo: ReturnType<typeof vi.fn>
+  workerTerminated: ReturnType<typeof vi.fn>
   lastSink: () => WorkerEventSink
 } {
   let lastSink: WorkerEventSink | undefined
@@ -105,11 +108,13 @@ function fakeControlPlane(
     } satisfies WorkerHandle
   })
   const cancelAssignTo = vi.fn()
+  const workerTerminated = vi.fn()
   if (over.assignTo) assignTo.mockImplementation(over.assignTo)
   return {
-    plane: { assignTo, cancelAssignTo } as unknown as WorkerControlPlane,
+    plane: { assignTo, cancelAssignTo, workerTerminated } as unknown as FargateControlPlane,
     assignTo,
     cancelAssignTo,
+    workerTerminated,
     lastSink: () => {
       if (!lastSink) throw new Error('assignTo was not called')
       return lastSink
@@ -162,6 +167,15 @@ describe('resolveFargateConfig', () => {
   it('parses optional CONDUIT_FARGATE_ROLE_ARN', () => {
     const cfg = resolveFargateConfig({ ...BASE_ENV, CONDUIT_FARGATE_ROLE_ARN: ROLE_ARN })
     expect(cfg.roleArn).toBe(ROLE_ARN)
+  })
+
+  it('polls running tasks every 15s unless CONDUIT_FARGATE_TASK_POLL_INTERVAL_MS says otherwise', () => {
+    const interval = (raw?: string) =>
+      resolveFargateConfig({ ...BASE_ENV, CONDUIT_FARGATE_TASK_POLL_INTERVAL_MS: raw }).taskPollIntervalMs
+    expect(interval()).toBe(15_000)
+    expect(interval('500')).toBe(500)
+    expect(interval('0')).toBe(15_000)
+    expect(interval('soon')).toBe(15_000)
   })
 
   it('omits roleArn when CONDUIT_FARGATE_ROLE_ARN is unset', () => {
@@ -864,6 +878,73 @@ describe('describeStoppedContainers', () => {
   })
 })
 
+describe('isWorkerContainerGone', () => {
+  it('is true for a stopped task, and for a task still deprovisioning after its container exited', () => {
+    expect(isWorkerContainerGone({ lastStatus: 'STOPPED' }, 'worker')).toBe(true)
+    expect(
+      isWorkerContainerGone(
+        { lastStatus: 'DEPROVISIONING', containers: [{ name: 'worker', lastStatus: 'STOPPED', exitCode: 137 }] },
+        'worker'
+      )
+    ).toBe(true)
+  })
+
+  it('is false while the worker may still be delivering', () => {
+    expect(
+      isWorkerContainerGone(
+        {
+          lastStatus: 'STOPPING',
+          containers: [
+            { name: 'worker', lastStatus: 'RUNNING' },
+            { name: 'sidecar', lastStatus: 'STOPPED' },
+          ],
+        },
+        'worker'
+      )
+    ).toBe(false)
+    expect(isWorkerContainerGone({ lastStatus: 'RUNNING' }, 'worker')).toBe(false)
+  })
+})
+
+describe('describeTaskDeath', () => {
+  const worker = (over: object) => [{ name: 'worker', ...over }]
+
+  it('leads with memory when ECS reports an out-of-memory kill', () => {
+    const text = describeTaskDeath(
+      {
+        stoppedReason: 'Essential container in task exited',
+        stopCode: 'EssentialContainerExited',
+        containers: worker({ exitCode: 137, reason: 'OutOfMemoryError: Container killed due to memory usage' }),
+      },
+      'worker',
+      '8192'
+    )
+    expect(text).toMatch(/^stopped mid-run, out of memory: container worker exited 137: OutOfMemoryError/)
+    expect(text).toContain('Essential container in task exited')
+    expect(text).toContain('8192 MiB')
+    expect(text).toContain('workerMemoryMib')
+  })
+
+  it('keeps the exit code inside the part of the line run history shows', () => {
+    const line = `[Conduit: worker fargate-01234567-89ab-cdef-0123-456789abcdef ${describeTaskDeath(
+      { stopCode: 'EssentialContainerExited', containers: worker({ exitCode: 137 }) },
+      'worker',
+      '8192'
+    )}`
+    expect(line.slice(0, 140)).toMatch(/likely out of memory: container worker exited 137/)
+  })
+
+  it('does not blame memory for a task somebody stopped, or for another exit code', () => {
+    expect(
+      describeTaskDeath({ stopCode: 'UserInitiated', containers: worker({ exitCode: 137 }) }, 'worker', '8192')
+    ).toBe('stopped mid-run: container worker exited 137; stop code UserInitiated')
+    expect(describeTaskDeath({ containers: worker({ exitCode: 1 }) }, 'worker', '8192')).toBe(
+      'stopped mid-run: container worker exited 1'
+    )
+    expect(describeTaskDeath({}, 'worker', '8192')).toBe('stopped mid-run: ECS recorded no reason')
+  })
+})
+
 describe('FargateWorkerFactory', () => {
   let ecs: FakeEcs
   let cp: ReturnType<typeof fakeControlPlane>
@@ -1391,3 +1472,193 @@ describe('FargateWorkerFactory', () => {
 function settle(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
+
+describe('watching the task of a run in progress', () => {
+  const POLL_MS = 10
+  const sink: WorkerEventSink = { onEvent: () => {}, onExit: () => {} }
+  const running = { taskArn: TASK_ARN, lastStatus: 'RUNNING', desiredStatus: 'RUNNING' }
+  const oomKilled = {
+    taskArn: TASK_ARN,
+    lastStatus: 'STOPPED',
+    desiredStatus: 'STOPPED',
+    stoppedReason: 'Essential container in task exited',
+    stopCode: 'EssentialContainerExited',
+    containers: [{ name: 'worker', lastStatus: 'STOPPED', exitCode: 137 }],
+  }
+  let ecs: FakeEcs
+  let cp: ReturnType<typeof fakeControlPlane>
+  let factory: FargateWorkerFactory
+  let rejections: unknown[]
+  const onUnhandled = (reason: unknown) => void rejections.push(reason)
+
+  const polls = () => ecs.of('DescribeTasksCommand').length
+  const pollsPass = async (n: number) => {
+    const target = polls() + n
+    await vi.waitFor(() => expect(polls()).toBeGreaterThanOrEqual(target), { timeout: 2_000, interval: 5 })
+  }
+
+  beforeEach(() => {
+    vi.mocked(reporter.captureException).mockClear()
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    rejections = []
+    process.on('unhandledRejection', onUnhandled)
+    ecs = new FakeEcs()
+    ecs.describeResponse = { tasks: [running], failures: [] }
+    cp = fakeControlPlane()
+    factory = new FargateWorkerFactory(
+      cp.plane,
+      baseConfig({ taskPollIntervalMs: POLL_MS }),
+      ecs as unknown as ECSClient,
+      { uncleanRetryMs: 0 }
+    )
+  })
+
+  afterEach(async () => {
+    await factory.shutdown()
+    await settle(0)
+    process.off('unhandledRejection', onUnhandled)
+    vi.mocked(console.warn).mockRestore()
+    expect(rejections).toEqual([])
+  })
+
+  it('fails the run with the exit code and stop reason once its task has stopped', async () => {
+    await factory.startRun({ ...SPEC, workerMemoryMib: 16384 }, sink)
+    await pollsPass(2)
+    expect(cp.workerTerminated).not.toHaveBeenCalled()
+
+    ecs.describeResponse = { tasks: [oomKilled], failures: [] }
+    await vi.waitFor(() => expect(cp.workerTerminated).toHaveBeenCalledTimes(1))
+    const [workerId, reason] = cp.workerTerminated.mock.calls[0] as [string, string]
+    expect(workerId).toBe('fargate-run-1')
+    expect(reason).toMatch(/exited 137.*Essential container in task exited.*16384 MiB/)
+
+    const after = polls()
+    await settle(POLL_MS * 5)
+    expect(polls()).toBe(after)
+    expect(cp.workerTerminated).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not wait for deprovisioning once the worker container has exited', async () => {
+    await factory.startRun(SPEC, sink)
+    ecs.describeResponse = { tasks: [{ ...oomKilled, lastStatus: 'DEPROVISIONING' }], failures: [] }
+    await vi.waitFor(() => expect(cp.workerTerminated).toHaveBeenCalledTimes(1))
+  })
+
+  it('leaves a task alone while it is only being asked to stop', async () => {
+    await factory.startRun(SPEC, sink)
+    ecs.describeResponse = {
+      tasks: [{ ...running, lastStatus: 'STOPPING', desiredStatus: 'STOPPED' }],
+      failures: [],
+    }
+    await pollsPass(3)
+    expect(cp.workerTerminated).not.toHaveBeenCalled()
+  })
+
+  it('does not report a finished run whose task stops right after its exit frame', async () => {
+    let recorded!: () => void
+    await factory.startRun(SPEC, {
+      onEvent: () => {},
+      onExit: () => new Promise<void>((resolve) => (recorded = resolve)),
+    })
+    await pollsPass(1)
+    void cp.lastSink().onExit('completed', 0)
+    ecs.describeResponse = { tasks: [oomKilled], failures: [] }
+    await settle(POLL_MS * 5)
+    recorded()
+    await settle(POLL_MS * 5)
+    expect(cp.workerTerminated).not.toHaveBeenCalled()
+  })
+
+  it('ignores a check that was already in flight when the exit frame arrived', async () => {
+    let answer!: (value: unknown) => void
+    const original = ecs.send.bind(ecs)
+    ecs.send = (command) => {
+      if (command.constructor.name !== 'DescribeTasksCommand' || polls() > 0) return original(command)
+      void original(command)
+      return new Promise((resolve) => (answer = resolve))
+    }
+    await factory.startRun(SPEC, sink)
+    await vi.waitFor(() => expect(answer).toBeDefined())
+    ecs.describeResponse = { tasks: [oomKilled], failures: [] }
+    void cp.lastSink().onExit('completed', 0)
+    answer({ tasks: [oomKilled], failures: [] })
+    await settle(POLL_MS * 3)
+    expect(cp.workerTerminated).not.toHaveBeenCalled()
+  })
+
+  it('keeps the run through failing checks, slows down, and reports the outage once', async () => {
+    const original = ecs.send.bind(ecs)
+    let failing = true
+    ecs.send = async (command) => {
+      const out = await original(command)
+      if (failing && command.constructor.name === 'DescribeTasksCommand') throw new Error('ThrottlingException')
+      return out
+    }
+    await factory.startRun(SPEC, sink)
+    const startedAt = Date.now()
+    await pollsPass(5)
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(POLL_MS * (1 + 2 + 4 + 8 + 16) * 0.9)
+    expect(cp.workerTerminated).not.toHaveBeenCalled()
+    expect(reporter.captureException).toHaveBeenCalledTimes(1)
+
+    failing = false
+    ecs.describeResponse = { tasks: [oomKilled], failures: [] }
+    await vi.waitFor(() => expect(cp.workerTerminated).toHaveBeenCalledTimes(1), { timeout: 2_000 })
+  })
+
+  it('does not fail a run because ECS cannot find its task', async () => {
+    await factory.startRun(SPEC, sink)
+    ecs.describeResponse = { tasks: [], failures: [{ arn: TASK_ARN, reason: 'MISSING' }] }
+    await pollsPass(5)
+    expect(cp.workerTerminated).not.toHaveBeenCalled()
+  })
+
+  it('checks every running task in one request, 100 at a time', async () => {
+    let n = 0
+    const arnOf = (i: number) => `${TASK_ARN}-${i}`
+    const original = ecs.send.bind(ecs)
+    ecs.send = async (command) => {
+      if (command.constructor.name === 'RunTaskCommand') {
+        ecs.runTaskResponse = { tasks: [{ taskArn: arnOf(n++) }], failures: [] }
+      }
+      return original(command)
+    }
+    await Promise.all(
+      Array.from({ length: 101 }, (_, i) => factory.startRun({ ...SPEC, runId: `run-${i}` }, sink))
+    )
+    ecs.calls = []
+    await pollsPass(4)
+    const sizes = ecs.of('DescribeTasksCommand').map((input) => (input.tasks as string[]).length)
+    expect(sizes.slice(0, 4)).toEqual([100, 1, 100, 1])
+  })
+
+  it('stops checking a cancelled run', async () => {
+    const handle = await factory.startRun(SPEC, sink)
+    await pollsPass(1)
+    ecs.describeResponse = { tasks: [oomKilled], failures: [] }
+    await handle.cancel()
+    await settle(POLL_MS * 5)
+    expect(cp.workerTerminated).not.toHaveBeenCalled()
+  })
+
+  it('stops checking on shutdown without stopping or failing the run', async () => {
+    await factory.startRun(SPEC, sink)
+    await pollsPass(1)
+    await factory.shutdown()
+    ecs.describeResponse = { tasks: [oomKilled], failures: [] }
+    const after = polls()
+    await settle(POLL_MS * 5)
+    expect(polls()).toBe(after)
+    expect(cp.workerTerminated).not.toHaveBeenCalled()
+    expect(ecs.of('StopTaskCommand')).toEqual([])
+  })
+
+  it('survives a control plane that throws', async () => {
+    cp.workerTerminated.mockImplementation(() => {
+      throw new Error('boom')
+    })
+    await factory.startRun(SPEC, sink)
+    ecs.describeResponse = { tasks: [oomKilled], failures: [] }
+    await vi.waitFor(() => expect(reporter.captureException).toHaveBeenCalledTimes(1))
+  })
+})
