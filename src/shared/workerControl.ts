@@ -27,7 +27,8 @@
  *
  * Lease semantics: if the server hears nothing from a worker (hello, heartbeat,
  * run:started, run:event, or run:exit) for longer than the lease window, it
- * treats the worker as dead and fails its active runs. Inbound run:event
+ * drops the connection and holds the worker's runs for the reconnect window, as
+ * after any other disconnect. Inbound run:event
  * frames count as liveness so a busy worker whose heartbeats are queued
  * behind large event sends is not expired.
  */

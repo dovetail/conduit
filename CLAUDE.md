@@ -67,7 +67,10 @@ Use `wss://` outside localhost — RunSpecs carry resolved secrets.
 **Protocol** (`src/shared/workerControl.ts` — types only): worker→server
 `worker:hello` (capabilities: which runner CLIs are on PATH; `activeRunIds` plus
 `pendingRunIds` for unacked delivery so a worker that finished while disconnected
-can still be adopted), `worker:heartbeat` (30s lease with active run ids),
+can still be adopted), `worker:heartbeat` (30s lease with active run ids; also
+sent at once on accepting a run). Both carry an optional `preparingRunIds`:
+accepted runs whose workspace is not ready yet. It is a field and not a message
+type because servers close the socket on a type they do not know.
 `run:started`, `run:event` (batched), `run:exit` — started/event/exit frames carry
 a per-run delivery sequence. Server→worker `run:assign` (RunSpec plus
 `reconnectTimeoutMs`), `run:ack` (highest contiguous sequence durably applied),
@@ -120,10 +123,27 @@ bounded ledger, so a reject that arrives while the CLI is still spawning still
 cancels the handle rather than leaking the process. A one-shot worker exits
 non-zero after a rejected or expired delivery.
 
-**Lease**: 75s without a hello, heartbeat, or run frame (`WORKER_LEASE_MS`)
-means the worker is dead; its in-memory assignments are failed. That is distinct
-from a socket close, which detaches a started remote assignment for the
-reconnect window instead of synthesizing immediate failure.
+**Workspace preparation**: `run:started` is sent only once the clone is done and
+the CLI is up, which takes minutes for a large repo. The assign timeout therefore
+covers only a worker that never acknowledges the run; once the run appears in
+`preparingRunIds` it has `CONDUIT_WORKER_PREPARE_TIMEOUT_MS` from assignment
+instead, and that budget keeps counting across reconnects. `run:cancel` during
+preparation ends the run immediately with `run:exit` `stopped`; the clone itself
+is not interrupted, and a CLI it still leads to is killed.
+
+**Lease**: 75s without receiving any frame (`WORKER_LEASE_MS`) means the
+connection is useless, not that the worker is dead. The server terminates the
+socket and treats it like any other disconnect.
+
+**Disconnect**: started and preparing runs are detached and wait one reconnect
+window for the same worker; a run the worker never acknowledged fails at once.
+If the window lapses after a lease expiry the error says contact was lost and the
+worker did not reconnect.
+
+**Confirmed termination**: `WorkerControlPlane.workerTerminated(workerId, reason)`
+is for factories that know the compute is gone. It fails every unsettled run of
+that worker immediately with `reason`, except one whose `run:exit` was already
+received: that result is kept, and saving it is retried from memory if needed.
 
 **Reconnect**: the worker retries with capped exponential backoff from the first
 disconnect (default five minutes, `CONDUIT_WORKER_RECONNECT_TIMEOUT_MS`, sent on
@@ -135,7 +155,8 @@ completion until `run:exit` is acknowledged. If the window expires, the worker
 cancels still-active execution and exits non-zero.
 
 **Server shutdown hands runs over.** A graceful server `SIGTERM` fails only
-assignments that have not started; started remote/eks/fargate runs stay
+assignments that have not started (including ones still preparing, which have no
+`workerId` recorded to recover by); started remote/eks/fargate runs stay
 `running` in the database (`WorkerControlPlane.stop()` never touches their
 sinks) and the Fargate factory stops only tasks whose worker never started the
 run. During a rolling deploy of the *server*, in-flight remote runs therefore
@@ -164,7 +185,8 @@ this guarantee.
 |----------|-------------|
 | `CONDUIT_WORKER_FACTORY` | `local` (default), `remote`, `eks`, or `fargate` |
 | `CONDUIT_WORKER_TOKEN` | Shared secret for /ws/worker upgrades |
-| `CONDUIT_WORKER_ASSIGN_TIMEOUT_MS` | run:assign → run:started timeout (default 120000) |
+| `CONDUIT_WORKER_ASSIGN_TIMEOUT_MS` | How long a worker may take to acknowledge a run (default 120000). Older workers do not report preparation, so for them it runs until run:started. |
+| `CONDUIT_WORKER_PREPARE_TIMEOUT_MS` | run:assign → run:started limit once the worker reports it is preparing (default 1800000) |
 | `CONDUIT_WORKER_CONNECT_TIMEOUT_MS` | `assignTo` wait for a named worker to dial in (default 600000) |
 | `CONDUIT_WORKER_RECONNECT_TIMEOUT_MS` | Delivery/reconnect window in ms (default 300000, clamped to 2147483647). Resolved once on the server and sent on every `run:assign`; tests inject short values. |
 | `CONDUIT_RUN_LOG_MAX_BYTES` | Per-run log cap in bytes (default 524288000, `0` disables). Applies to local writes and durable remote appends alike. |
