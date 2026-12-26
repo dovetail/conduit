@@ -42,6 +42,7 @@ import { reporter } from './observability'
 import { AgentBusyError, reportAgentBusy, type RunOwner } from './agentBusy'
 import { isRetryableStartFailure } from './runStartFailure'
 import { getWorkerFactory } from './workers'
+import { peekWorkerControlPlane } from './workerControl'
 
 /**
  * Run orchestrator. Owns everything about a run EXCEPT execution: DB records,
@@ -1125,6 +1126,9 @@ export async function stopRun(runId: string): Promise<void> {
       const stopped = await updateRunIfRunning(runId, { status: 'stopped', endedAt: Date.now() })
       if (stopped) {
         startingBroadcast('run:statusChange', { runId, status: 'stopped' })
+        // A remote worker may be mid-clone. There is no handle to cancel until
+        // it finishes, so tell it directly rather than let it run on.
+        peekWorkerControlPlane()?.requestCancel(runId)
       } else {
         stopRequestedWhileStarting.delete(runId)
       }
