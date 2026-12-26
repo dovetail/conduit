@@ -40,6 +40,7 @@ const GIT_STUB = `#!/bin/sh
 if [ "$1" = clone ]; then
   touch "$GATES/cloning"
   while [ ! -f "$GATES/clone-ok" ]; do sleep 0.02; done
+  if [ -f "$GATES/clone-fails" ]; then echo "fatal: Remote branch main not found in upstream origin" >&2; exit 128; fi
   exit 0
 fi
 exit 0
@@ -192,6 +193,15 @@ describe('conduit-worker process', () => {
     // Probing the CLIs blocks the worker, so reconnecting mid-run must not repeat it.
     expect(fs.readFileSync(path.join(gates, 'version-probes'), 'utf8')).toBe('\n')
   }, 40_000)
+
+  it('reports why preparation failed', async () => {
+    await start({})
+    const { outcome } = assign()
+    openGate('clone-fails')
+    openGate('clone-ok')
+    await vi.waitFor(() => expect(outcome.error?.message, output).toMatch(/failed to start run .*Remote branch main not found/), WAIT)
+    expect(await workerExit).toBe(0)
+  }, 30_000)
 
   it('stops a run cancelled mid-clone at once and exits', async () => {
     await start({})

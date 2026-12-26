@@ -95,6 +95,8 @@ export interface WorkerRunExitMessage {
   sequence?: number
   status: WorkerExitStatus
   exitCode?: number | null
+  /** Why the run could not be started. Credentials are already redacted. */
+  error?: string
 }
 
 /** Sequenced run frames retained by the worker until the server ACKs them. */
@@ -356,6 +358,7 @@ export function parseWorkerToServerMessage(raw: string): WorkerMessageParseResul
           sequence: sequence.sequence,
           status: value.status as WorkerExitStatus,
           exitCode: value.exitCode as number | null | undefined,
+          error: typeof value.error === 'string' ? value.error : undefined,
         },
       }
     }

@@ -36,6 +36,7 @@ import {
   WORKER_HEARTBEAT_INTERVAL_MS,
 } from '../shared/workerControl'
 import { LocalWorkerFactory } from '../server/workers/localWorker'
+import { startRunMemoryWatch } from '../server/memoryPressure'
 import { deleteMcpConfig } from '../main/utils/mcpConfigFile'
 import { deleteClaudeConfig } from '../main/utils/claudeConfig'
 import { deleteWorkspace } from '../main/execution/workspace'
@@ -85,6 +86,9 @@ if (!SERVER_URL || !TOKEN) {
 /** Delay before removing a finished run's workspace, so executables it spawned
  *  can exit and release file handles first (mirrors the server's cleanup). */
 const WORKSPACE_CLEANUP_DELAY_MS = 30_000
+
+/** Keeps a start error's frame small; git can print a lot before it fails. */
+const START_ERROR_MAX_CHARS = 2_000
 
 /** Delay before resending frames whose write failed on a live connection. */
 const REDRAIN_DELAY_MS = 1_000
@@ -263,13 +267,18 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
   let ended = false
   /** Deliver the run's one terminal frame. A later end (a cancelled clone that
    *  still finishes, a CLI killed after its cancel) has nothing left to report. */
-  const end = async (status: WorkerExitStatus, exitCode: number | null | undefined): Promise<void> => {
+  const end = async (
+    status: WorkerExitStatus,
+    exitCode: number | null | undefined,
+    error?: string
+  ): Promise<void> => {
     if (ended) return
     ended = true
+    stopMemoryWatch()
     if (deliveryQueues.get(runId) !== delivery) return
     const handle = handles.get(runId)
     handles.delete(runId)
-    await recordLocalExit(events, delivery, { type: 'run:exit', runId, status, exitCode })
+    await recordLocalExit(events, delivery, { type: 'run:exit', runId, status, exitCode, error })
     await drainOrDefer(delivery)
     console.log(`[worker] Run ${runId} exited: ${status} (code ${exitCode ?? 'n/a'})`)
     if (handle) cleanupAfterRun(runId, handle)
@@ -287,6 +296,10 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
       void end(status, exitCode)
     },
   }
+
+  const stopMemoryWatch = startRunMemoryWatch((text) => {
+    sink.onEvent({ kind: 'raw', stream: 'system', text })
+  })
 
   // A clone cannot be interrupted, so a cancel reports the run as stopped right
   // away and whatever the clone leads to is discarded below.
@@ -325,7 +338,8 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
     console.error(`[worker] Failed to start run ${runId}:`, err)
     if (cancelled) return
     preparing.delete(runId)
-    await end('failed', null)
+    const reason = err instanceof Error ? err.message : String(err)
+    await end('failed', null, reason.slice(0, START_ERROR_MAX_CHARS))
   }
 }
 
@@ -543,6 +557,12 @@ const shutdown = createIdempotentShutdown(async (exitCode) => {
   // Give the close frame a moment to flush before exiting.
   await new Promise<void>((resolve) => setTimeout(resolve, 500))
   process.exit(exitCode)
+})
+
+// Node exits on an unhandled rejection by default, which would throw away an
+// hour-long run over one stray promise.
+process.on('unhandledRejection', (reason) => {
+  console.error('[worker] Unhandled rejection:', reason)
 })
 
 process.on('SIGINT', () => void shutdown())

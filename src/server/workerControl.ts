@@ -18,7 +18,7 @@ import type { Duplex } from 'stream'
 import * as path from 'path'
 import type { RunSpec, WorkerEventSink, WorkerHandle, WorkerExitStatus } from '../shared/worker'
 import type { RunEventInit } from '../shared/types'
-import type { ServerToWorkerMessage, WorkerCapabilities } from '../shared/workerControl'
+import type { ServerToWorkerMessage, WorkerCapabilities, WorkerRunExitMessage } from '../shared/workerControl'
 import {
   WORKER_LEASE_MS,
   WORKER_MAX_MESSAGE_BYTES,
@@ -66,6 +66,11 @@ const DEFAULT_SOCKET_PROBE_TIMEOUT_MS = 300
 function parsePositiveMs(raw: string | undefined, fallback: number): number {
   const n = Number(raw)
   return Number.isFinite(n) && n > 0 ? clampTimerDelayMs(n) : fallback
+}
+
+function startFailure(workerId: string, msg: WorkerRunExitMessage): Error {
+  const detail = msg.error ? `: ${msg.error}` : ''
+  return new Error(`Worker ${workerId} failed to start run ${msg.runId} (status: ${msg.status})${detail}`)
 }
 
 /**
@@ -913,7 +918,7 @@ export class WorkerControlPlane {
   private async handleRunExit(
     ws: WebSocket,
     workerId: string | undefined,
-    msg: { runId: string; sequence?: number; status: WorkerExitStatus; exitCode?: number | null }
+    msg: WorkerRunExitMessage
   ): Promise<void> {
     if (this.ackIfFinalized(ws, workerId, msg.runId, msg.sequence)) return
     if (this.ackIfTerminalRecovery(ws, workerId, msg.runId, msg.sequence)) return
@@ -922,9 +927,7 @@ export class WorkerControlPlane {
     if (!this.acceptMode(a, msg.sequence !== undefined)) return
     if (msg.sequence === undefined) {
       if (!a.started) {
-        a.fail(
-          new Error(`Worker ${a.workerId} failed to start run ${msg.runId} (status: ${msg.status})`)
-        )
+        a.fail(startFailure(a.workerId, msg))
       } else {
         clearTimeout(a.timeout)
         this.clearReconnectTimer(a)
@@ -940,9 +943,7 @@ export class WorkerControlPlane {
       return
     }
     if (!a.started) {
-      a.fail(
-        new Error(`Worker ${a.workerId} failed to start run ${msg.runId} (status: ${msg.status})`)
-      )
+      a.fail(startFailure(a.workerId, msg))
       a.durableSequence = msg.sequence
       this.finalAcks.set(msg.runId, { workerId: a.workerId, sequence: msg.sequence })
       this.sendAck(ws, msg.runId, msg.sequence)
