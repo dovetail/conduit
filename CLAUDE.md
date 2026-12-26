@@ -240,6 +240,26 @@ task stays running while the worker retries delivery; once the terminal ACK
 arrives the one-shot worker exits and the task reaches `STOPPED`. A replacement
 server does not need the old factory's in-memory task ARN for that normal path.
 
+While runs execute, one shared `DescribeTasks` poll (every
+`CONDUIT_FARGATE_TASK_POLL_INTERVAL_MS`, default 15000) covers all of their
+tasks. When a task's worker container has exited, the run fails through
+`WorkerControlPlane.workerTerminated` with the ECS exit code and stop reason.
+Failed polls and `MISSING` tasks never fail a run; the lease covers those. The
+poll knows only tasks this process started, so a run adopted after a server
+restart is not watched. EKS Jobs are not watched at all.
+
+A finished run's task (or EKS Job) is stopped only once its outcome is recorded,
+because the worker may be asked to resend the exit frame, or after the delivery
+window plus a minute.
+
+**Memory**: on Linux the agent CLI is spawned with a raised `oom_score_adj`,
+which its children inherit, so an out-of-memory kill takes them rather than the
+worker (`src/server/workers/oomPreference.ts`). It does not help where the
+container sets `memory.oom.group`, and it has not been verified on Fargate. The
+heap cap (`memoryCapMb`) is per Node process: it does not limit how many run at
+once, and a value above Node's default (about 2 GiB in an 8 GiB task) raises the
+ceiling.
+
 **Remote run specifics**: repo agents use `workspace.kind: 'repo-clone'` — a
 shallow clone straight from the remote with the run's short-lived token (no
 server bare-clone dependency); `fixedDir` agents are rejected for remote (the
