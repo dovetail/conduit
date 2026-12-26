@@ -2514,6 +2514,196 @@ describe('WorkerControlPlane.workerTerminated', () => {
       captureWarning.mockRestore()
     }
   })
+
+  function gatedDeliveryLog(gateSeq: number) {
+    let entered!: () => void
+    let release!: () => void
+    const onEntered = new Promise<void>((resolve) => (entered = resolve))
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const open: OpenDeliveryLog = async (logPath, opts) => {
+      const inner = await openDeliveryLog(logPath, opts)
+      return {
+        get cursor() {
+          return inner.cursor
+        },
+        get capped() {
+          return inner.capped
+        },
+        append: async (events, sequence) => {
+          if (sequence === gateSeq) {
+            entered()
+            await held
+          }
+          return inner.append(events, sequence)
+        },
+      }
+    }
+    return { open, onEntered, release }
+  }
+
+  it('lets an already-received run:exit queued behind a slow log append beat workerTerminated', async () => {
+    const gate = gatedDeliveryLog(2)
+    ctx = await startServer({ openDeliveryLog: gate.open })
+    const { worker, seen } = await startRun()
+    sendJson(worker.ws, {
+      type: 'run:event',
+      runId: SPEC.runId,
+      sequence: 2,
+      events: [{ kind: 'raw', stream: 'stdout', text: 'final line' }],
+    })
+    sendJson(worker.ws, {
+      type: 'run:exit',
+      runId: SPEC.runId,
+      sequence: 3,
+      status: 'completed',
+      exitCode: 0,
+    })
+    await gate.onEntered
+    // Let the TCP socket deliver the queued run:exit frame into the server's chain.
+    await settle(30)
+
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    await settle(20)
+    gate.release()
+
+    await vi.waitFor(() => expect(ctx.controlPlane.activeAssignmentCount).toBe(0))
+    await settle(50)
+    expect(seen.exits).toEqual(['completed'])
+    expect(seen.events).toEqual(['final line'])
+  })
+
+  it('does not let a wedged log append block workerTerminated forever', async () => {
+    const gate = gatedDeliveryLog(2)
+    ctx = await startServer({
+      openDeliveryLog: gate.open,
+      frameDrainTimeoutMs: 60,
+    })
+    const { worker, seen } = await startRun()
+    sendJson(worker.ws, {
+      type: 'run:event',
+      runId: SPEC.runId,
+      sequence: 2,
+      events: [{ kind: 'raw', stream: 'stdout', text: 'stuck' }],
+    })
+    await gate.onEntered
+
+    const startedAt = Date.now()
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    await vi.waitFor(() => expect(seen.exits).toEqual(['failed']), { timeout: 1_000 })
+    expect(Date.now() - startedAt).toBeLessThan(800)
+    expect(seen.events).toEqual([`[Conduit: worker w1 terminated: ${REASON} — failing this run.]`])
+    expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
+
+    // Unblocking the wedged append afterwards must not leak stale events or double-exit.
+    gate.release()
+    await settle(50)
+    expect(seen.exits).toEqual(['failed'])
+    expect(seen.events).toEqual([`[Conduit: worker w1 terminated: ${REASON} — failing this run.]`])
+  })
+
+  it('lets an already-received run:exit queued behind a slow log append beat socket close', async () => {
+    const gate = gatedDeliveryLog(2)
+    ctx = await startServer({ openDeliveryLog: gate.open, reconnectTimeoutMs: 100 })
+    const { worker, seen } = await startRun()
+    sendJson(worker.ws, {
+      type: 'run:event',
+      runId: SPEC.runId,
+      sequence: 2,
+      events: [{ kind: 'raw', stream: 'stdout', text: 'before close' }],
+    })
+    sendJson(worker.ws, {
+      type: 'run:exit',
+      runId: SPEC.runId,
+      sequence: 3,
+      status: 'completed',
+      exitCode: 0,
+    })
+    await gate.onEntered
+    await settle(30)
+
+    worker.ws.close()
+    await waitDisconnected(ctx)
+    gate.release()
+
+    await vi.waitFor(() => expect(ctx.controlPlane.activeAssignmentCount).toBe(0))
+    await settle(150)
+    expect(seen.exits).toEqual(['completed'])
+    expect(seen.events).toEqual(['before close'])
+  })
+
+  it('lets an already-received run:exit queued behind a slow log append beat lease expiry', async () => {
+    const gate = gatedDeliveryLog(2)
+    ctx = await startServer({ openDeliveryLog: gate.open, leaseMs: 80, reconnectTimeoutMs: 100 })
+    const { worker, seen } = await startRun()
+    sendJson(worker.ws, {
+      type: 'run:event',
+      runId: SPEC.runId,
+      sequence: 2,
+      events: [{ kind: 'raw', stream: 'stdout', text: 'before lease' }],
+    })
+    sendJson(worker.ws, {
+      type: 'run:exit',
+      runId: SPEC.runId,
+      sequence: 3,
+      status: 'completed',
+      exitCode: 0,
+    })
+    await gate.onEntered
+    // Let lease expire while seq 2 is still blocked in log.append.
+    await waitDisconnected(ctx)
+    gate.release()
+
+    await vi.waitFor(() => expect(ctx.controlPlane.activeAssignmentCount).toBe(0))
+    await settle(150)
+    expect(seen.exits).toEqual(['completed'])
+    expect(seen.events).toEqual(['before lease'])
+  })
+
+  it('lets an in-flight reconnect adoption beat the reconnect timer', async () => {
+    let enteredRecover!: () => void
+    let releaseRecover!: () => void
+    const recoverEntered = new Promise<void>((resolve) => (enteredRecover = resolve))
+    const recoverHeld = new Promise<void>((resolve) => (releaseRecover = resolve))
+    ctx = await startServer({
+      reconnectTimeoutMs: 100,
+      recoverRun: async (runId) => {
+        if (runId === 'earlier-run') {
+          enteredRecover()
+          await recoverHeld
+        }
+        return undefined
+      },
+    })
+    const { worker, seen } = await startRun()
+    worker.ws.terminate()
+    await waitDisconnected(ctx)
+
+    // Reconnect before the reconnect timer fires, with an earlier run whose
+    // recovery holds the worker:hello chain past reconnectTimeoutMs.
+    const reconnecting = connectSocket(ctx)
+    const ws = await reconnecting
+    const messages: ServerToWorkerMessage[] = []
+    ws.on('message', (d) => messages.push(JSON.parse(d.toString()) as ServerToWorkerMessage))
+    sendJson(ws, {
+      type: 'worker:hello',
+      workerId: 'w1',
+      capabilities: { runners: ['claude'], version: '2' },
+      activeRunIds: [SPEC.runId],
+      pendingRunIds: ['earlier-run', SPEC.runId],
+    })
+    await recoverEntered
+    // Wait past the 100ms reconnect window while adoptPendingRuns is still in flight.
+    await settle(140)
+    releaseRecover()
+
+    await vi.waitFor(() =>
+      expect(messages).toContainEqual({ type: 'run:resume', runId: SPEC.runId, sequence: 1 })
+    )
+    expect(seen.exits).toEqual([])
+    sendJson(ws, { type: 'run:exit', runId: SPEC.runId, sequence: 2, status: 'completed', exitCode: 0 })
+    await vi.waitFor(() => expect(seen.exits).toEqual(['completed']))
+    expect(seen.events).toEqual([])
+  })
 })
 
 describe('WorkerControlPlane dispatch while the worker connection changes', () => {
