@@ -2,7 +2,7 @@ import cron, { type ScheduledTask } from 'node-cron'
 import type { Trigger, TriggerContext, CronTriggerConfig, ExecutionRun } from '../../shared/types'
 import { listAllEnabledTriggers, getTrigger, updateTrigger } from '../../main/db/queries/triggers'
 import { getAgent } from '../../main/db/queries/agents'
-import { startRunServer } from '../runner'
+import { startRunServer, stopRunRetries } from '../runner'
 import { reporter } from '../observability'
 import { AgentBusyError, reportAgentBusy } from '../agentBusy'
 
@@ -45,6 +45,7 @@ export class TriggerService {
       task.stop()
     }
     this.cronJobs.clear()
+    void stopRunRetries()
   }
 
   registerTrigger(trigger: Trigger): void {

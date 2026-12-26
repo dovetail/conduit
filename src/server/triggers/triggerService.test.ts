@@ -30,7 +30,10 @@ vi.mock('../../main/db/queries/agents', () => ({
 }))
 
 const startRunServer = vi.fn()
-vi.mock('../runner', () => ({ startRunServer: (...args: unknown[]) => startRunServer(...args) }))
+vi.mock('../runner', () => ({
+  startRunServer: (...args: unknown[]) => startRunServer(...args),
+  stopRunRetries: async () => {},
+}))
 const captureException = vi.fn()
 const captureMessage = vi.fn()
 vi.mock('../observability', () => ({

@@ -212,6 +212,9 @@ describe('startRunServer worker attachment', () => {
         expect.objectContaining({ tags: expect.objectContaining({ op: 'attachWorker', runId: run.id }) })
       )
     )
-    expect(mocks.updateRun).toHaveBeenCalledWith(run.id, expect.objectContaining({ status: 'failed' }))
+    expect(mocks.updateRunIfRunning).toHaveBeenCalledWith(
+      run.id,
+      expect.objectContaining({ status: 'failed', lastLine: 'Failed to start run: clone failed' })
+    )
   })
 })

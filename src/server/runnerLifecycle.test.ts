@@ -220,3 +220,186 @@ describe('one live run per agent', () => {
   })
 })
 
+
+describe('a run whose worker never starts', () => {
+  const TIMEOUT = new Error('Worker fargate-1 did not start run run-1 within 120000ms')
+
+  async function startAndSettle(agentId: string, context: TriggerContext | undefined = CRON): Promise<ExecutionRun> {
+    const run = await startRunServer(agentId, broadcast, context, undefined, { awaitWorker: false })
+    await vi.waitFor(() => expect(mocks.captureException).toHaveBeenCalled())
+    return mocks.rows.get(run.id) as unknown as ExecutionRun
+  }
+
+  const log = (run: ExecutionRun): string => fs.readFileSync(run.logPath, 'utf8')
+
+  it('is retried when triggered, and only the last attempt is announced', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    mocks.startRun.mockRejectedValue(TIMEOUT)
+
+    const first = await startAndSettle('agent-retry')
+    expect(first).toMatchObject({ status: 'failed', lastLine: `Failed to start run: ${TIMEOUT.message}` })
+    expect(log(first)).toContain('Worker did not start — retrying in 5 minutes (retry 1 of 2)')
+    expect(mocks.publishRunResult).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    await vi.waitFor(() => expect(rowsFor('agent-retry').filter((r) => r.status === 'failed')).toHaveLength(2))
+    await vi.waitFor(() => expect(log(rowsFor('agent-retry')[1]!)).toContain('retry 2 of 2'))
+    expect(mocks.publishRunResult).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(15 * 60_000)
+    await vi.waitFor(() => expect(mocks.publishRunResult).toHaveBeenCalledOnce())
+    expect(rowsFor('agent-retry')).toHaveLength(3)
+
+    await vi.advanceTimersByTimeAsync(60 * 60_000)
+    expect(rowsFor('agent-retry')).toHaveLength(3)
+    expect(mocks.publishRunResult).toHaveBeenCalledOnce()
+  })
+
+  it('is recorded and announced once like any failed run when started by a person', async () => {
+    mocks.startRun.mockRejectedValue(TIMEOUT)
+    await expect(startRunServer('agent-manual', broadcast)).rejects.toBe(TIMEOUT)
+
+    const run = rowsFor('agent-manual')[0]!
+    expect(run).toMatchObject({ status: 'failed', endedAt: expect.any(Number), durationMs: expect.any(Number) })
+    expect(statusChanges('failed')).toHaveLength(1)
+    expect(mocks.publishRunResult).toHaveBeenCalledOnce()
+    expect(mocks.publishRunResult.mock.calls[0]![1]).toMatchObject({ id: run.id, lastLine: run.lastLine })
+  })
+
+  it('is not retried when the CLI had already produced output', async () => {
+    mocks.startRun.mockImplementation(async (_spec: unknown, sink: { onEvent: (e: unknown) => void }) => {
+      sink.onEvent({ kind: 'assistant', text: 'Opening a pull request' })
+      throw TIMEOUT
+    })
+    const run = await startAndSettle('agent-output')
+    expect(log(run)).not.toContain('retrying')
+    expect(mocks.publishRunResult).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['a pooled worker, which may carry on with the run', 'remote'],
+    ['a local run', 'local'],
+  ])('is not retried on %s', async (_name, kind) => {
+    mocks.factoryKind = kind
+    mocks.startRun.mockRejectedValue(TIMEOUT)
+    await startAndSettle(`agent-${kind}`)
+    expect(mocks.publishRunResult).toHaveBeenCalledOnce()
+  })
+
+  it('is not retried when its repository could not be authenticated or synced', async () => {
+    mocks.startRun.mockRejectedValue(TIMEOUT)
+    mocks.resolveRepoAuthSafe.mockResolvedValueOnce({ auth: {}, error: new Error('App is not installed') })
+    await startAndSettle('agent-repo-auth')
+    await vi.waitFor(() => expect(mocks.publishRunResult).toHaveBeenCalledTimes(1))
+
+    mocks.getRepository.mockResolvedValueOnce({
+      id: 'repo-1', name: 'w', url: 'https://github.com/a/b.git', authMethod: 'pat', defaultBranch: 'main', syncStatus: 'error',
+    })
+    await startAndSettle('agent-repo-sync')
+    await vi.waitFor(() => expect(mocks.publishRunResult).toHaveBeenCalledTimes(2))
+  })
+
+  it('fails the run when it cannot be prepared, without retrying', async () => {
+    mocks.buildRunMcpConfig.mockRejectedValue(new Error('token cannot be decrypted'))
+    await expect(startRunServer('agent-prepare', broadcast, CRON)).rejects.toThrow('token cannot be decrypted')
+
+    expect(rowsFor('agent-prepare')[0]).toMatchObject({
+      status: 'failed',
+      lastLine: 'Failed to prepare run: token cannot be decrypted',
+      durationMs: expect.any(Number),
+    })
+    expect(mocks.startRun).not.toHaveBeenCalled()
+    expect(mocks.publishRunResult).toHaveBeenCalledOnce()
+  })
+
+  it('announces the original failure when its retry finds the agent busy', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    mocks.startRun.mockRejectedValueOnce(TIMEOUT)
+    const failed = await startAndSettle('agent-superseded')
+    mocks.captureException.mockClear()
+    await startRunServer('agent-superseded', broadcast)
+
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+
+    await vi.waitFor(() => expect(mocks.publishRunResult).toHaveBeenCalledOnce())
+    expect(mocks.publishRunResult.mock.calls[0]![1]).toMatchObject({ id: failed.id, status: 'failed' })
+    expect(mocks.captureException).not.toHaveBeenCalled()
+  })
+})
+
+describe('a terminal status that cannot be saved', () => {
+  it('is saved once the database is back, so a failed start does not block its agent', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    mocks.statusWriteErrors.push(new Error('database is unavailable'), new Error('database is unavailable'))
+    mocks.startRun.mockRejectedValueOnce(new Error('no capacity'))
+    await expect(startRunServer('agent-db-down', broadcast)).rejects.toThrow('no capacity')
+    expect(rowsFor('agent-db-down')[0]!.status).toBe('running')
+
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    await vi.waitFor(() => expect(rowsFor('agent-db-down')[0]!.status).toBe('failed'))
+    await vi.waitFor(() => expect(mocks.publishRunResult).toHaveBeenCalledOnce())
+    await expect(startRunServer('agent-db-down', broadcast)).resolves.toMatchObject({ status: 'running' })
+  })
+
+  it('is saved for a live run whose exit is reported only once', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let sink!: { onExit: (status: string, code: number) => Promise<void> }
+    mocks.startRun.mockImplementationOnce(async (spec: { runId: string }, s: typeof sink) => {
+      sink = s
+      return makeHandle(spec.runId)
+    })
+    const run = await startRunServer('agent-exit-lost', broadcast)
+    mocks.statusWriteErrors.push(new Error('database is unavailable'))
+    await expect(sink.onExit('completed', 0)).rejects.toThrow('database is unavailable')
+
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    await vi.waitFor(() => expect(mocks.rows.get(run.id)).toMatchObject({ status: 'completed', exitCode: 0 }))
+  })
+
+  it('is saved for a run stopped while its worker was starting', async () => {
+    let attach!: (h: WorkerHandle) => void
+    mocks.startRun.mockReturnValueOnce(new Promise<WorkerHandle>((resolve) => (attach = resolve)))
+    const run = await startRunServer('agent-stop-lost', broadcast, undefined, undefined, { awaitWorker: false })
+    mocks.statusWriteErrors.push(new Error('database is unavailable'))
+    await expect(stopRun(run.id)).rejects.toThrow('database is unavailable')
+
+    const handle = makeHandle(run.id)
+    attach(handle)
+
+    await vi.waitFor(() => expect(mocks.rows.get(run.id)!.status).toBe('stopped'))
+    await vi.waitFor(() => expect(handle.cancel).toHaveBeenCalledOnce())
+  })
+})
+
+describe('a run that attached', () => {
+  it('is not failed when its worker identity cannot be saved', async () => {
+    mocks.updateRun.mockRejectedValueOnce(new Error('database is unavailable'))
+
+    const run = await startRunServer('agent-identity', broadcast, CRON)
+
+    expect(run).toMatchObject({ status: 'running', workerId: `worker-${run.id}` })
+    expect(mocks.rows.get(run.id)!.status).toBe('running')
+    expect(mocks.publishRunResult).not.toHaveBeenCalled()
+    expect(mocks.captureException).toHaveBeenCalledOnce()
+  })
+})
+
+describe('server shutdown', () => {
+  it('announces failures whose retry this process will never make', async () => {
+    vi.resetModules()
+    const runner = await import('./runner')
+    mocks.startRun.mockRejectedValue(new Error('Worker fargate-1 disconnected'))
+    const first = await runner.startRunServer('agent-shutdown', broadcast, CRON, undefined, { awaitWorker: false })
+    await vi.waitFor(() => expect(mocks.captureException).toHaveBeenCalled())
+    expect(mocks.publishRunResult).not.toHaveBeenCalled()
+
+    runner.stopRunRetries()
+    await vi.waitFor(() => expect(mocks.publishRunResult).toHaveBeenCalledOnce())
+    expect(mocks.publishRunResult.mock.calls[0]![1]).toMatchObject({ id: first.id })
+
+    await runner.startRunServer('agent-shutdown-2', broadcast, CRON).catch(() => {})
+    expect(mocks.publishRunResult).toHaveBeenCalledTimes(2)
+  })
+})

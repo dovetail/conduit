@@ -1,6 +1,6 @@
 import * as fs from 'fs'
 import * as path from 'path'
-import type { AgentConfig, ExecutionRun, RunEvent, RunUsage, TriggerContext, RunnerType, Repository } from '../shared/types'
+import type { AgentConfig, ExecutionRun, RunEvent, RunEventInit, RunUsage, TriggerContext, RunnerType, Repository } from '../shared/types'
 import type { RunSpec, WorkspaceSpec, WorkerEventSink, WorkerHandle } from '../shared/worker'
 import { summarizeEvent } from '../shared/runEvents'
 import { formatRunMetering, mergeRunUsage } from '../shared/usage'
@@ -25,14 +25,15 @@ import { LOGS_DIR } from '../main/utils/paths'
 import { removeWorktree } from './gitOps'
 import { buildRunFailureReport, failedStartLastLine, isDerivedWorkerControlFailure } from './runFailure'
 import { planTransientRetry, type RunRetryPlan } from './runRetry'
-import { resolvePushCredential } from './githubApp'
+import { isTransientGithubError, resolvePushCredential } from './githubApp'
 import { repoCliEnvEntries, resolveRepoAuthSafe } from './repoAuth'
 import { publishRunResult } from './publisher'
 import { buildTriggeredPrompt } from './triggers/promptBuilder'
 import { createRunEventHandlers } from './runEventSink'
 import { resolveRunLogMaxBytes } from './runDeliveryLog'
 import { reporter } from './observability'
-import { AgentBusyError, type RunOwner } from './agentBusy'
+import { AgentBusyError, reportAgentBusy, type RunOwner } from './agentBusy'
+import { isRetryableStartFailure } from './runStartFailure'
 import { getWorkerFactory } from './workers'
 
 /**
@@ -229,22 +230,60 @@ export function setRunRetryStarterForTests(fn: RunStarter | null): void {
   retryStarter = fn
 }
 
+/** Deliver a finished run to its agent's publish targets and log each outcome. */
+async function publishRunOutcome(run: ExecutionRun, runner: RunnerType): Promise<void> {
+  const tags = { component: 'runner', op: 'publishRunResult', runId: run.id, runner }
+  try {
+    const outcomes = (await publishRunResult(run.agentId, run)) ?? []
+    for (const outcome of outcomes) {
+      if (outcome.ok) {
+        appendRunLog(run.id, `Published to ${outcome.targetName}`, run.logPath)
+        continue
+      }
+      appendRunLog(run.id, `⚠️  Publish to ${outcome.targetName} failed: ${outcome.error}`, run.logPath)
+      reporter.captureException(new Error(`Publish to ${outcome.targetName} failed: ${outcome.error}`), { tags })
+    }
+  } catch (err) {
+    console.error(`[server/runner] Publish failed for run ${run.id}:`, err)
+    reporter.captureException(err instanceof Error ? err : new Error(String(err)), { tags })
+  }
+}
+
+/** Retries waiting out their backoff; calling one gives it up. */
+const pendingRetries = new Set<() => Promise<void>>()
+let retriesStopped = false
+
 /**
- * Start a failed run again after its backoff. Fire-and-forget: the timer is
- * unref'd so it never holds the process open, and a retry lost to a server
- * restart just leaves the original failure on record.
+ * Give up the retries this process will not live to make, announcing the
+ * failures they were holding back. Failures from here on are announced directly.
  */
-function scheduleRunRetry(run: ExecutionRun, plan: RunRetryPlan, broadcast: BroadcastFn): void {
+export async function stopRunRetries(): Promise<void> {
+  retriesStopped = true
+  await Promise.all([...pendingRetries].map((giveUp) => giveUp()))
+}
+
+/**
+ * Start a failed run again after its backoff. The failure was not announced, on
+ * the promise that the retry's outcome would be, so a retry that cannot start
+ * announces it after all. The timer is unref'd so it never holds the process
+ * open; a crash during the backoff leaves only the failure on record.
+ */
+function scheduleRunRetry(run: ExecutionRun, plan: RunRetryPlan, broadcast: BroadcastFn, runner: RunnerType): void {
   const base = run.triggerContext!
+  const start: RunStarter =
+    retryStarter ??
+    ((agentId, send, context, startedBy) => startRunServer(agentId, send, context, startedBy, { awaitWorker: false }))
+  const giveUp = async (): Promise<void> => {
+    clearTimeout(timer)
+    pendingRetries.delete(giveUp)
+    appendRunLog(run.id, '⚠ Retry cancelled: the Conduit server is shutting down.', run.logPath)
+    await publishRunOutcome(run, runner)
+  }
   const timer = setTimeout(() => {
+    pendingRetries.delete(giveUp)
     void (async () => {
       try {
-        const retried = await (retryStarter ?? startRunServer)(
-          run.agentId,
-          broadcast,
-          { ...base, retry: plan.retry },
-          run.startedBy
-        )
+        const retried = await start(run.agentId, broadcast, { ...base, retry: plan.retry }, run.startedBy)
         appendRunLog(run.id, `Retry started as run ${retried.id}.`, run.logPath)
         broadcast('trigger:fired', {
           triggerId: base.triggerId,
@@ -255,14 +294,20 @@ function scheduleRunRetry(run: ExecutionRun, plan: RunRetryPlan, broadcast: Broa
       } catch (err) {
         const e = err instanceof Error ? err : new Error(String(err))
         appendRunLog(run.id, `⚠ Retry could not start: ${e.message}`, run.logPath)
-        reporter.captureException(e, {
-          tags: { component: 'runner', op: 'retryRun', runId: run.id, agentId: run.agentId },
-        })
+        const tags = { component: 'runner', op: 'retryRun', runId: run.id, agentId: run.agentId }
+        if (e instanceof AgentBusyError) reportAgentBusy(e, tags)
+        else reporter.captureException(e, { tags })
+        await publishRunOutcome(run, runner)
       }
     })()
   }, plan.delayMs)
   timer.unref?.()
+  pendingRetries.add(giveUp)
 }
+
+/** First wait before saving a terminal status again; doubles up to the maximum. */
+const FINALIZE_RETRY_INITIAL_MS = 5_000
+const FINALIZE_RETRY_MAX_MS = 60_000
 
 /** Delay before removing a run's workspace, so executables it spawned can exit
  *  and release file handles before we delete the directory. */
@@ -333,6 +378,10 @@ export interface RunOrchestration {
   sink: WorkerEventSink
   emitSystemMessage: (text: string) => void
   register: (handle: WorkerHandle) => void
+  finalize: ActiveRun['finalize']
+  /** Fail a run whose CLI never started. Never rejects: a status that cannot be
+   *  saved is retried in the background. */
+  failStart: (reason: string, opts: { retryable: boolean }) => Promise<void>
   abort: () => void
   /** Run `cb` once the run leaves the active set (terminal state or abort). */
   onFinalized: (cb: () => void) => void
@@ -351,6 +400,11 @@ export function createRunOrchestration(opts: {
   const runId = run.id
   const agentId = run.agentId
   const logStream = fs.createWriteStream(run.logPath, { flags: 'a', encoding: 'utf8' })
+  // A stream error without a listener is an uncaught exception, so a full disk
+  // would take the server and every other run down with this log.
+  logStream.on('error', (err) => {
+    console.error(`[server/runner] Could not write the log of run ${runId}:`, err)
+  })
 
   let logBytesWritten = 0
   try {
@@ -382,7 +436,7 @@ export function createRunOrchestration(opts: {
 
   /** Append to the run's own jsonl, honoring the per-run byte cap. */
   function persistRunEvent(event: RunEvent): void {
-    if (logCapped) return
+    if (logCapped || logStream.writableEnded || logStream.destroyed) return
     const line = JSON.stringify(event)
     logStream.write(line + '\n')
     if (RUN_LOG_MAX_BYTES <= 0) return
@@ -430,8 +484,16 @@ export function createRunOrchestration(opts: {
   })
 
   let finalized = false
+  /** The run has left this process: its terminal status is saved, or it was aborted. */
+  let closed = false
+  let workerProducedOutput = false
+  let endedAt: number | undefined
+  let finalizeRetryTimer: NodeJS.Timeout | undefined
+  let finalizeRetryDelayMs = FINALIZE_RETRY_INITIAL_MS
   const finalizers: Array<() => void> = []
-  const runFinalizers = (): void => {
+  const close = (): void => {
+    closed = true
+    clearTimeout(finalizeRetryTimer)
     for (const cb of finalizers.splice(0)) cb()
   }
   let workspacePath: string | undefined = run.workspacePath
@@ -448,15 +510,21 @@ export function createRunOrchestration(opts: {
    * acknowledged. Cleanup, the log-stream close, and the finalized hook only
    * run once the status is durable. A publish failure after that point is
    * reported but not rethrown — terminal state must not be applied twice.
+   *
+   * Only a sequenced exit is replayed by its sender. A lost lease, a failed
+   * start, or a local exit is reported once, so an unsaved status is also
+   * retried here; otherwise the run would block its agent until a restart.
    */
   async function finalizeRun(
     status: 'completed' | 'failed' | 'stopped',
-    exitCode: number | null | undefined
+    exitCode: number | null | undefined,
+    startFailure?: { retryable: boolean }
   ): Promise<void> {
     if (finalized) return
     finalized = true
+    clearTimeout(finalizeRetryTimer)
 
-    const endedAt = Date.now()
+    endedAt ??= Date.now()
     const durationMs = endedAt - run.startedAt
 
     let finalRun: ExecutionRun | null
@@ -471,6 +539,11 @@ export function createRunOrchestration(opts: {
       })
     } catch (err) {
       finalized = false
+      finalizeRetryTimer = setTimeout(() => {
+        finalizeRun(status, exitCode, startFailure).catch(() => {})
+      }, finalizeRetryDelayMs)
+      finalizeRetryTimer.unref?.()
+      finalizeRetryDelayMs = Math.min(finalizeRetryDelayMs * 2, FINALIZE_RETRY_MAX_MS)
       console.error(`[server/runner] Terminal update failed for run ${runId}:`, err)
       reporter.captureException(err instanceof Error ? err : new Error(String(err)), {
         tags: { component: 'runner', op: 'finalizeRun', runId, runner },
@@ -479,7 +552,7 @@ export function createRunOrchestration(opts: {
     }
 
     activeProcesses.delete(runId)
-    runFinalizers()
+    close()
 
     // Metering summary: goes through the normal event path so it lands in the
     // run's log, the process log (stdout), and the live broadcast as one
@@ -518,53 +591,48 @@ export function createRunOrchestration(opts: {
         // A transient provider failure on a triggered run is retried instead of
         // announced: the retry's own outcome is what the channel should hear about.
         const retryPlan =
-          status === 'failed'
+          status === 'failed' && !retriesStopped
             ? planTransientRetry({
                 runId,
                 lastLine,
                 exitCode,
                 durationMs,
                 triggerContext: run.triggerContext,
+                startFailure,
               })
             : null
         if (retryPlan) {
           const mins = Math.round(retryPlan.delayMs / 60_000)
           appendRunLog(
             runId,
-            `Model provider unavailable — retrying in ${mins} minute${mins === 1 ? '' : 's'} ` +
+            `${startFailure ? 'Worker did not start' : 'Model provider unavailable'} — retrying in ${mins} minute${mins === 1 ? '' : 's'} ` +
               `(retry ${retryPlan.attempt} of ${retryPlan.maxAttempts}).`,
             run.logPath
           )
-          scheduleRunRetry(run, retryPlan, broadcast)
+          scheduleRunRetry({ ...run, ...finalRun, logPath: run.logPath }, retryPlan, broadcast, runner)
           return
         }
-        const outcomes = (await publishRunResult(agentId, finalRun)) ?? []
-        for (const outcome of outcomes) {
-          if (outcome.ok) {
-            appendRunLog(runId, `Published to ${outcome.targetName}`)
-            continue
-          }
-          appendRunLog(runId, `⚠️  Publish to ${outcome.targetName} failed: ${outcome.error}`)
-          reporter.captureException(new Error(`Publish to ${outcome.targetName} failed: ${outcome.error}`), {
-            tags: { component: 'runner', op: 'publishRunResult', runId, runner },
-          })
-        }
+        await publishRunOutcome({ ...finalRun, logPath: run.logPath }, runner)
       }
-    } catch (err) {
-      console.error(`[server/runner] Publish failed for run ${runId}:`, err)
-      reporter.captureException(err instanceof Error ? err : new Error(String(err)), {
-        tags: { component: 'runner', op: 'publishRunResult', runId, runner },
-      })
     } finally {
       notifyRunFinalized()
     }
   }
 
+  /** Anything but Conduit's own notices came from the CLI, so the CLI ran. */
+  function noteWorkerOutput(event: RunEventInit): void {
+    if (event.kind !== 'raw' || event.stream !== 'system') workerProducedOutput = true
+  }
+
   const sink: WorkerEventSink = {
     onEvent: (init) => {
+      noteWorkerOutput(init)
       eventHandlers.onEvent(init)
     },
-    onDurableEvent: eventHandlers.onDurableEvent,
+    onDurableEvent: (event) => {
+      noteWorkerOutput(event)
+      return eventHandlers.onDurableEvent(event)
+    },
     onError: (err) => {
       console.error(`[server/runner] Spawn error for run ${runId}:`, err)
       reporter.captureException(err, {
@@ -589,7 +657,21 @@ export function createRunOrchestration(opts: {
     emitSystemMessage: (text) => {
       eventHandlers.onEvent({ kind: 'raw', stream: 'system', text })
     },
+    finalize: finalizeRun,
+    failStart: async (reason, { retryable }) => {
+      eventHandlers.onEvent({ kind: 'raw', stream: 'system', text: reason })
+      lastLine = reason.slice(0, 500)
+      try {
+        await finalizeRun('failed', undefined, { retryable: retryable && !workerProducedOutput })
+      } catch {
+        // Already reported, and being retried.
+      }
+    },
     register: (handle) => {
+      if (closed) {
+        cleanupRun(runId, handle.workspacePath, handle.ephemeral, handle.worktreeClonePath)
+        return
+      }
       workspacePath = handle.workspacePath
       isEphemeral = handle.ephemeral
       worktreeClonePath = handle.worktreeClonePath
@@ -603,11 +685,12 @@ export function createRunOrchestration(opts: {
     },
     abort: () => {
       finalized = true
-      runFinalizers()
+      close()
       logStream.end()
     },
     onFinalized: (cb) => {
-      finalizers.push(cb)
+      if (closed) cb()
+      else finalizers.push(cb)
     },
   }
 }
@@ -748,6 +831,8 @@ async function startClaimedRun(
   let repoCli: { authMethod: Repository['authMethod']; url: string; token?: string } | undefined
   // Set for GitHub App repos, whose installation tokens expire mid-run.
   let refreshableRepo: Pick<Repository, 'id' | 'url' | 'authMethod'> | undefined
+  // Set when the repository itself needs fixing, which starting again cannot do.
+  let repoNeedsAttention = false
 
   if (agent.repositoryId) {
     const repo = await getRepository(agent.repositoryId)
@@ -775,6 +860,8 @@ async function startClaimedRun(
     // opaque credential error otherwise, so record why in both Sentry and the
     // run log (the run-log line is emitted below, once the log stream is open).
     const { auth: repoAuth, error: pushTokenError } = await resolveRepoAuthSafe(repo)
+    repoNeedsAttention =
+      repo.syncStatus === 'error' || (!!pushTokenError && !isTransientGithubError(pushTokenError))
     pushToken = repoAuth.token
     repoCli = { authMethod: repo.authMethod, url: repo.url, token: pushToken }
     if (pushTokenError) {
@@ -840,29 +927,6 @@ async function startClaimedRun(
   startingRuns.set(runId, broadcast)
   releaseAgent()
 
-  // 4. Materialize the MCP config content (global merge + OAuth tokens + env
-  //    expansion) for the RunSpec. This can throw (e.g. an MCP OAuth token that
-  //    can't be decrypted). Since the run record already exists, an unhandled
-  //    throw here would leave it orphaned as "running" forever with no log — so
-  //    on failure we mark it failed, record why in its log, and surface it.
-  let mcpConfigContent: string
-  let mcpOAuthServers: RunMcpOAuthServer[]
-  try {
-    ;({ content: mcpConfigContent, oauthServers: mcpOAuthServers } = await buildRunMcpConfig(
-      agent.mcpConfig,
-      actingUserId
-    ))
-  } catch (err) {
-    startingRuns.delete(runId)
-    const msg = err instanceof Error ? err.message : String(err)
-    appendRunLog(runId, `Failed to prepare run: ${msg}`)
-    cleanupRun(runId, undefined, false)
-    await updateRun(runId, { status: 'failed', endedAt: Date.now(), lastLine: `Failed to prepare run: ${msg}` })
-    broadcast('run:statusChange', { runId, status: 'failed' })
-    reporter.captureException(err, { tags: { component: 'runner', op: 'prepareRun', runId } })
-    throw err
-  }
-
   const orch = createRunOrchestration({ run, broadcast, runner: agent.runner })
 
   // Surface a broken push credential into the run log so it's attributable at a
@@ -875,26 +939,59 @@ async function startClaimedRun(
     )
   }
 
-  // 6. Build the fully-resolved RunSpec and hand execution to the worker
-  //    factory. Events stream back through the sink into the pipeline above.
-  const spec: RunSpec = {
-    runId,
-    agentId,
-    runner: agent.runner,
-    model: agent.model,
-    effort: agent.effort,
-    prompt: triggerContext ? buildTriggeredPrompt(agent.prompt, triggerContext) : agent.prompt,
-    env: await buildRunnerEnvOverlay(agent, startedBy, repoCli),
-    mcpConfigContent,
-    mcpOAuthServerKeys: mcpOAuthServers.length ? mcpOAuthServers.map((s) => s.key) : undefined,
-    strictMcpConfig: agent.runner === 'claude' ? !agent.enableRepoMcps : undefined,
-    workerMemoryMib: agent.workerMemoryMib,
-    memoryCapMb: resolveMemoryCapMb(agent.memoryCapMb) || undefined,
-    workspace: workspaceSpec,
+  // 4. Build the fully-resolved RunSpec, including the MCP config content
+  //    (global merge + OAuth tokens + env expansion). This can throw, e.g. on an
+  //    MCP OAuth token that can't be decrypted, and the run record already
+  //    exists, so the failure has to be recorded on it.
+  let spec: RunSpec
+  let mcpOAuthServers: RunMcpOAuthServer[]
+  try {
+    const mcp = await buildRunMcpConfig(agent.mcpConfig, actingUserId)
+    mcpOAuthServers = mcp.oauthServers
+    spec = {
+      runId,
+      agentId,
+      runner: agent.runner,
+      model: agent.model,
+      effort: agent.effort,
+      prompt: triggerContext ? buildTriggeredPrompt(agent.prompt, triggerContext) : agent.prompt,
+      env: await buildRunnerEnvOverlay(agent, startedBy, repoCli),
+      mcpConfigContent: mcp.content,
+      mcpOAuthServerKeys: mcpOAuthServers.length ? mcpOAuthServers.map((s) => s.key) : undefined,
+      strictMcpConfig: agent.runner === 'claude' ? !agent.enableRepoMcps : undefined,
+      workerMemoryMib: agent.workerMemoryMib,
+      memoryCapMb: resolveMemoryCapMb(agent.memoryCapMb) || undefined,
+      workspace: workspaceSpec,
+    }
+  } catch (err) {
+    startingRuns.delete(runId)
+    stopRequestedWhileStarting.delete(runId)
+    await orch.failStart(`Failed to prepare run: ${err instanceof Error ? err.message : String(err)}`, {
+      retryable: false,
+    })
+    reporter.captureException(err, { tags: { component: 'runner', op: 'prepareRun', runId } })
+    if (options.awaitWorker === false) return (await getRun(runId)) ?? run
+    throw err
   }
 
+  /** Close a run stopped before it attached. stopRun normally saved the status
+   *  already; this saves it when that write failed. */
+  const finishStopped = async (): Promise<void> => {
+    try {
+      await orch.finalize('stopped', null)
+    } catch {
+      // Already reported, and being retried.
+    }
+  }
+
+  // 5. Hand execution to the worker factory. Events stream back through the sink.
   const attachWorker = async (): Promise<ExecutionRun> => {
     try {
+      if (stopRequestedWhileStarting.delete(runId)) {
+        await finishStopped()
+        return (await getRun(runId)) ?? run
+      }
+
       let handle: WorkerHandle
       try {
         handle = await factory.startRun(spec, orch.sink)
@@ -902,35 +999,30 @@ async function startClaimedRun(
         // Rethrown to the caller (WS 'runs:start' handler / triggerService), which
         // reports it — capturing here too would double-report. The factory rolls
         // back any workspace/config it created before throwing.
-        // Persist lastLine so a failed start (disk full, clone error) is visible in
-        // run history instead of a blank Failed row — cron retries used to pile up
-        // unlabeled failures while the volume was exhausted.
-        const lastLine = failedStartLastLine(err)
-        orch.emitSystemMessage(lastLine)
-        cleanupRun(runId, undefined, false)
-        orch.abort()
+        const reason = failedStartLastLine(err)
         if (stopRequestedWhileStarting.delete(runId)) {
-          // stopRun already recorded the run as stopped; keep that terminal status.
-          throw err
+          orch.emitSystemMessage(reason)
+          await finishStopped()
+        } else {
+          await orch.failStart(reason, {
+            retryable: !repoNeedsAttention && isRetryableStartFailure(err, factory.kind),
+          })
         }
-        await updateRun(runId, { status: 'failed', endedAt: Date.now(), lastLine })
-        broadcast('run:statusChange', { runId, status: 'failed' })
         throw err
       }
 
+      orch.register(handle)
       if (stopRequestedWhileStarting.delete(runId)) {
         orch.emitSystemMessage('Run stopped before its worker finished starting.')
+        await finishStopped()
         try {
           await handle.cancel()
         } catch (err) {
           console.error(`[server/runner] Failed to cancel run ${runId}:`, err)
         }
-        cleanupRun(runId, handle.workspacePath, handle.ephemeral, handle.worktreeClonePath)
-        orch.abort()
         return (await getRun(runId)) ?? run
       }
 
-      orch.register(handle)
       if (refreshableRepo && pushToken && handle.updateRepoToken) {
         startRepoTokenRefresh(runId, refreshableRepo, handle, orch)
       }
@@ -939,8 +1031,18 @@ async function startClaimedRun(
       }
 
       // Record the resolved workspace path (worker-local for remote factories) and
-      // the executing worker's identity.
-      return await updateRun(runId, { workspacePath: handle.workspacePath, workerId: handle.workerId })
+      // the executing worker's identity. The run is live either way; without them
+      // it only cannot be recovered after a server restart.
+      const identity = { workspacePath: handle.workspacePath, workerId: handle.workerId }
+      try {
+        return await updateRun(runId, identity)
+      } catch (err) {
+        console.error(`[server/runner] Could not record the worker of run ${runId}:`, err)
+        reporter.captureException(err instanceof Error ? err : new Error(String(err)), {
+          tags: { component: 'runner', op: 'recordWorker', runId },
+        })
+        return { ...run, ...identity }
+      }
     } finally {
       startingRuns.delete(runId)
     }
