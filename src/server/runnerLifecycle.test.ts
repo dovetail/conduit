@@ -228,6 +228,84 @@ describe('one live run per agent', () => {
     expect(mocks.rows.get('orphan')).toMatchObject({ status: 'stopped', endedAt: expect.any(Number) })
     await expect(startRunServer('agent-orphan', broadcast, CRON)).resolves.toMatchObject({ status: 'running' })
   })
+
+  it('returns the stopped run without reporting an error when an awaited start is stopped and rejects', async () => {
+    let rejectStart!: (err: Error) => void
+    mocks.startRun.mockReturnValueOnce(new Promise<WorkerHandle>((_resolve, reject) => (rejectStart = reject)))
+
+    const startP = startRunServer('agent-stop-awaited', broadcast)
+    await vi.waitFor(() => expect(rowsFor('agent-stop-awaited')).toHaveLength(1))
+    const runId = rowsFor('agent-stop-awaited')[0]!.id
+
+    await stopRun(runId)
+    rejectStart(new Error('Worker fargate-1 failed to start run (status: stopped)'))
+
+    await expect(startP).resolves.toMatchObject({ id: runId, status: 'stopped' })
+    expect(mocks.captureException).not.toHaveBeenCalled()
+    expect(mocks.publishRunResult).not.toHaveBeenCalled()
+  })
+
+  it('does not report an error when an unawaited start is stopped and rejects', async () => {
+    let rejectStart!: (err: Error) => void
+    mocks.startRun.mockReturnValueOnce(new Promise<WorkerHandle>((_resolve, reject) => (rejectStart = reject)))
+
+    const run = await startRunServer('agent-stop-unawaited', broadcast, CRON, undefined, { awaitWorker: false })
+    await stopRun(run.id)
+    rejectStart(new Error('Worker fargate-1 failed to start run (status: stopped)'))
+
+    await new Promise((r) => setTimeout(r, 20))
+    expect(mocks.rows.get(run.id)!.status).toBe('stopped')
+    expect(mocks.captureException).not.toHaveBeenCalled()
+    expect(mocks.publishRunResult).not.toHaveBeenCalled()
+  })
+
+  it('blocks a new run while a stopped starting run is still settling, then frees the agent', async () => {
+    let rejectStart!: (err: Error) => void
+    mocks.startRun.mockReturnValueOnce(new Promise<WorkerHandle>((_resolve, reject) => (rejectStart = reject)))
+
+    const run = await startRunServer('agent-stop-blocks', broadcast, CRON, undefined, { awaitWorker: false })
+    await stopRun(run.id)
+    expect(mocks.rows.get(run.id)!.status).toBe('stopped')
+
+    const err = await startRunServer('agent-stop-blocks', broadcast, CRON).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AgentBusyError)
+    expect(err).toMatchObject({ runId: run.id, startedAt: run.startedAt, owner: 'starting' })
+
+    rejectStart(new Error('cancelled'))
+    await vi.waitFor(async () => {
+      await expect(startRunServer('agent-stop-blocks', broadcast, CRON)).resolves.toMatchObject({ status: 'running' })
+    })
+  })
+
+  it('bounds how long a wedged stopped starting run can block its agent', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    mocks.startRun.mockReturnValueOnce(new Promise<WorkerHandle>(() => {}))
+
+    const run = await startRunServer('agent-stop-bound', broadcast, CRON, undefined, { awaitWorker: false })
+    await stopRun(run.id)
+
+    await expect(startRunServer('agent-stop-bound', broadcast, CRON)).rejects.toMatchObject({
+      runId: run.id,
+      owner: 'starting',
+    })
+
+    await vi.advanceTimersByTimeAsync(60_000)
+
+    await expect(startRunServer('agent-stop-bound', broadcast, CRON)).resolves.toMatchObject({ status: 'running' })
+  })
+
+  it('keeps the stop request when stopRun is called twice while starting', async () => {
+    let attach!: (h: WorkerHandle) => void
+    mocks.startRun.mockReturnValueOnce(new Promise<WorkerHandle>((resolve) => (attach = resolve)))
+
+    const run = await startRunServer('agent-double-stop', broadcast, CRON, undefined, { awaitWorker: false })
+    await stopRun(run.id)
+    await stopRun(run.id)
+
+    const handle = makeHandle(run.id)
+    attach(handle)
+    await vi.waitFor(() => expect(handle.cancel).toHaveBeenCalledOnce())
+  })
 })
 
 

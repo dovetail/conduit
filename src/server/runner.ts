@@ -126,12 +126,30 @@ interface ActiveRun {
 // Active runs keyed by runId
 const activeProcesses = new Map<string, ActiveRun>()
 
+interface StartingRun {
+  agentId: string
+  startedAt: number
+  broadcast: BroadcastFn
+  /** Set when a user requested stop while the worker was still starting. */
+  stoppedAt?: number
+  /** True once stopRun persisted the `stopped` status for this starting run. */
+  stoppedInDb?: boolean
+}
+
 /**
- * Runs accepted by `startRunServer` whose worker has not attached yet, mapped to
- * the broadcast used for their status updates. `stopRun` consults this for runs
- * that are not in `activeProcesses` yet.
+ * Longest a starting run that was stopped may keep blocking its agent while
+ * its worker/start settles. Prevents overlapping starts during normal teardown
+ * without letting a wedged factory lock out the agent indefinitely.
  */
-const startingRuns = new Map<string, BroadcastFn>()
+export const STOPPED_START_BLOCK_MS = 60_000
+
+/**
+ * Runs accepted by `startRunServer` whose worker has not attached yet.
+ * `stopRun` consults this for runs that are not in `activeProcesses` yet, and
+ * `assertAgentIdle` keeps blocking the agent until the start settles (bounded
+ * once stopped).
+ */
+const startingRuns = new Map<string, StartingRun>()
 
 /** Runs stopped while their worker was still attaching; cancelled once it attaches. */
 const stopRequestedWhileStarting = new Set<string>()
@@ -182,6 +200,13 @@ async function assertAgentIdle(agentId: string, agentName: string): Promise<void
   for (const [runId, active] of activeProcesses) {
     if (active.agentId !== agentId) continue
     throw new AgentBusyError(agentName, { runId, startedAt: active.startedAt, owner: 'executing' })
+  }
+  for (const [runId, starting] of startingRuns) {
+    if (starting.agentId !== agentId) continue
+    if (starting.stoppedAt !== undefined && Date.now() - starting.stoppedAt >= STOPPED_START_BLOCK_MS) {
+      continue
+    }
+    throw new AgentBusyError(agentName, { runId, startedAt: starting.startedAt, owner: 'starting' })
   }
   let running = await getRunningRunForAgent(agentId)
   // The run may have finished between the read and the ownership check, which
@@ -992,7 +1017,7 @@ async function startClaimedRun(
   const runId = run.id
   // Marked as starting in the same tick the record becomes visible to this
   // process, so the run never looks abandoned to a competing start.
-  startingRuns.set(runId, broadcast)
+  startingRuns.set(runId, { agentId, startedAt: run.startedAt, broadcast })
   releaseAgent()
 
   const orch = createRunOrchestration({ run, broadcast, runner: agent.runner })
@@ -1074,7 +1099,7 @@ async function startClaimedRun(
     try {
       if (stopRequestedWhileStarting.delete(runId)) {
         await finishStopped()
-        return (await getRun(runId)) ?? run
+        return (await getRun(runId)) ?? { ...run, status: 'stopped' }
       }
 
       let handle: WorkerHandle
@@ -1088,11 +1113,11 @@ async function startClaimedRun(
         if (stopRequestedWhileStarting.delete(runId)) {
           orch.emitSystemMessage(reason)
           await finishStopped()
-        } else {
-          await orch.failStart(reason, {
-            retryable: !repoNeedsAttention && isRetryableStartFailure(err, factory.kind),
-          })
+          return (await getRun(runId)) ?? { ...run, status: 'stopped' }
         }
+        await orch.failStart(reason, {
+          retryable: !repoNeedsAttention && isRetryableStartFailure(err, factory.kind),
+        })
         throw err
       }
 
@@ -1105,7 +1130,7 @@ async function startClaimedRun(
         } catch (err) {
           console.error(`[server/runner] Failed to cancel run ${runId}:`, err)
         }
-        return (await getRun(runId)) ?? run
+        return (await getRun(runId)) ?? { ...run, status: 'stopped' }
       }
 
       if (repoToRefresh && handle.updateRepoToken) {
@@ -1151,17 +1176,30 @@ async function startClaimedRun(
 export async function stopRun(runId: string): Promise<void> {
   const activeRun = activeProcesses.get(runId)
   if (!activeRun) {
-    const startingBroadcast = startingRuns.get(runId)
-    if (startingBroadcast) {
+    const starting = startingRuns.get(runId)
+    if (starting) {
+      if (starting.stoppedInDb) {
+        peekWorkerControlPlane()?.requestCancel(runId)
+        return
+      }
+      const alreadyRequested = stopRequestedWhileStarting.has(runId)
       stopRequestedWhileStarting.add(runId)
-      const stopped = await updateRunIfRunning(runId, { status: 'stopped', endedAt: Date.now() })
+      starting.stoppedAt ??= Date.now()
+      const endedAt = Date.now()
+      const stopped = await updateRunIfRunning(runId, {
+        status: 'stopped',
+        endedAt,
+        durationMs: endedAt - starting.startedAt,
+      })
       if (stopped) {
-        startingBroadcast('run:statusChange', { runId, status: 'stopped' })
+        starting.stoppedInDb = true
+        starting.broadcast('run:statusChange', { runId, status: 'stopped' })
         // A remote worker may be mid-clone. There is no handle to cancel until
         // it finishes, so tell it directly rather than let it run on.
         peekWorkerControlPlane()?.requestCancel(runId)
-      } else {
+      } else if (!alreadyRequested) {
         stopRequestedWhileStarting.delete(runId)
+        starting.stoppedAt = undefined
       }
       return
     }
