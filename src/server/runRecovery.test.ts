@@ -84,7 +84,7 @@ vi.mock('./observability', () => ({
 }))
 
 import { recoverRemoteRun, reconcileOrphanedRuns, stopOrphanReconciliation } from './runRecovery'
-import { getActiveRunIds, stopRun } from './runner'
+import { createRunOrchestration, getActiveRunIds, stopRun } from './runner'
 
 const RECOVERABLE = ['remote', 'eks', 'fargate'] as const
 
@@ -716,5 +716,27 @@ describe('recoverRemoteRun', () => {
     expect(await recoverRemoteRun(local.id, 'worker-1', broadcast)).toBeUndefined()
     expect(await recoverRemoteRun('missing-run', 'worker-1', broadcast)).toBeUndefined()
     expect(await recoverRemoteRun(mismatch.id, 'impostor', broadcast)).toBeUndefined()
+  })
+})
+
+describe('recoverRemoteRun for a run this process launched', () => {
+  it('declines while its outcome is still being saved, so a stop stays a stop', async () => {
+    const { dir, close } = tmpDir()
+    try {
+      const run = fixture({ id: 'run-owned', logPath: path.join(dir, 'run-owned.jsonl') })
+      runs.set(run.id, run)
+      const orch = createRunOrchestration({ run, broadcast: () => {}, runner: 'claude' })
+      orch.register({ runId: run.id, workerId: 'worker-1', ephemeral: false, cancel: async () => {} })
+
+      updateRunIfRunning.mockRejectedValueOnce(new Error('database is unavailable'))
+      await expect(orch.finalize('stopped', null)).rejects.toThrow(/unavailable/)
+
+      await expect(recoverRemoteRun(run.id, 'worker-1', () => {})).resolves.toBeUndefined()
+      await orch.finalize('stopped', null)
+      expect(runs.get(run.id)?.status).toBe('stopped')
+      expect(getActiveRunIds().has(run.id)).toBe(false)
+    } finally {
+      close()
+    }
   })
 })

@@ -309,6 +309,13 @@ export async function recoverRemoteRun(
       }
     }
 
+    // This process already owns the run and holds its outcome, which it is still
+    // trying to save. A second owner would replay the exit over that outcome.
+    if (getActiveRunIds().has(runId) && !recoveredBindings.has(runId)) {
+      abandonAdoption(runId)
+      return undefined
+    }
+
     const binding = await bindRecoveredRun(run, broadcast)
     const latest = await getRun(runId)
     const pending = pendingExpiry.get(runId)
