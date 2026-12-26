@@ -231,6 +231,8 @@ export class WorkerControlPlane {
       timer: NodeJS.Timeout
     }
   >()
+  /** Runs picked up for a worker but not sent yet: their delivery log is opening. */
+  private dispatching = new Set<{ workerId: string; abort: (err: Error) => void }>()
   private leaseTimer: NodeJS.Timeout
   private readonly assignTimeoutMs: number
   private readonly prepareTimeoutMs: number
@@ -338,7 +340,10 @@ export class WorkerControlPlane {
   ): Promise<WorkerHandle> {
     const timeoutMs = waitMs ?? this.connectTimeoutMs
     const existing = this.workers.get(workerId)
-    if (existing) return this.assignToConnected(existing, spec, sink)
+    if (existing && this.isLiveSocket(existing.ws)) {
+      return this.assignToConnected(existing, spec, sink, Date.now() + timeoutMs)
+    }
+    const deadline = Date.now() + timeoutMs
     return new Promise<WorkerHandle>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.waiters.delete(workerId)
@@ -348,7 +353,7 @@ export class WorkerControlPlane {
         resolve: (worker) => {
           clearTimeout(timer)
           this.waiters.delete(workerId)
-          resolve(this.assignToConnected(worker, spec, sink))
+          resolve(this.assignToConnected(worker, spec, sink, deadline))
         },
         reject: (err) => {
           clearTimeout(timer)
@@ -366,22 +371,50 @@ export class WorkerControlPlane {
    */
   cancelAssignTo(workerId: string, err: Error): void {
     this.waiters.get(workerId)?.reject(err)
+    this.abortDispatches(err, workerId)
     for (const a of [...this.runs.values()]) {
       if (a.workerId !== workerId || a.started) continue
       this.giveUpUnstarted(a, err)
     }
   }
 
+  private abortDispatches(err: Error, workerId?: string): void {
+    for (const d of [...this.dispatching]) {
+      if (workerId === undefined || d.workerId === workerId) d.abort(err)
+    }
+  }
+
+  /**
+   * Send a run to a connected worker. The connection can go away while the
+   * delivery log opens; until the run is sent, a named worker (`deadline` set)
+   * can simply be waited for again.
+   */
   private async assignToConnected(
-    worker: ConnectedWorker,
+    picked: ConnectedWorker,
     spec: RunSpec,
-    sink: WorkerEventSink
+    sink: WorkerEventSink,
+    deadline?: number
   ): Promise<WorkerHandle> {
     const runId = spec.runId
-    // A brand-new assignment starts at cursor 0, so the writer is opened with a
-    // known cursor and never scans the log. Done before run:assign is sent, so
-    // no frame can arrive before the assignment is registered.
-    const log = await this.openDeliveryLogFor(runId, 0)
+    const workerId = picked.workerId
+    let abort!: (err: Error) => void
+    const aborted = new Promise<never>((_, reject) => (abort = reject))
+    const dispatch = { workerId, abort }
+    this.dispatching.add(dispatch)
+    let log: DeliveryLogWriter
+    try {
+      // A brand-new assignment starts at cursor 0, so the writer is opened with a
+      // known cursor and never scans the log. Done before run:assign is sent, so
+      // no frame can arrive before the assignment is registered.
+      log = await Promise.race([this.openDeliveryLogFor(runId, 0), aborted])
+    } finally {
+      this.dispatching.delete(dispatch)
+    }
+    const worker = this.workers.get(workerId)
+    if (!worker || !this.isLiveSocket(worker.ws)) {
+      if (deadline === undefined) throw new Error(`Worker ${workerId} disconnected`)
+      return this.assignTo(workerId, spec, sink, Math.max(0, deadline - Date.now()))
+    }
     return new Promise<WorkerHandle>((resolve, reject) => {
       const generation = this.nextAssignmentGeneration++
       const assignId = `${generation}`
@@ -1485,6 +1518,7 @@ export class WorkerControlPlane {
       waiter.reject(new Error('Worker control plane is shutting down'))
     }
     this.waiters.clear()
+    this.abortDispatches(new Error('Worker control plane is shutting down'))
     for (const a of [...this.runs.values()]) {
       this.clearReconnectTimer(a)
       this.clearExitRedrive(a)

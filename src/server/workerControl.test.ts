@@ -2216,6 +2216,82 @@ describe('WorkerControlPlane workspace preparation', () => {
   })
 })
 
+describe('WorkerControlPlane dispatch while the worker connection changes', () => {
+  let ctx: TestCtx
+  let release!: () => void
+  beforeEach(async () => {
+    let first = true
+    const held = new Promise<void>((resolve) => (release = resolve))
+    ctx = await startServer({
+      openDeliveryLog: async (logPath, opts) => {
+        if (first) {
+          first = false
+          await held
+        }
+        return openDeliveryLog(logPath, opts)
+      },
+    })
+  })
+  afterEach(async () => {
+    release()
+    await ctx.close()
+    delete process.env.CONDUIT_WORKER_TOKEN
+  })
+  const sink = { onEvent: () => {}, onExit: () => {} }
+
+  it('waits for a named worker that dropped before its run was sent', async () => {
+    const worker = await connectWorker(ctx)
+    const started = ctx.controlPlane.assignTo('w1', SPEC, sink)
+    worker.ws.terminate()
+    await waitDisconnected(ctx)
+    release()
+    const back = await connectWorker(ctx)
+    expect(await back.next(500)).toMatchObject({ type: 'run:assign', spec: SPEC })
+    sendJson(back.ws, { type: 'run:started', runId: SPEC.runId, sequence: 1 })
+    expect((await started).runId).toBe(SPEC.runId)
+  })
+
+  it('sends the run on the connection that replaced the first one', async () => {
+    await connectWorker(ctx)
+    const started = ctx.controlPlane.assignTo('w1', SPEC, sink)
+    const replacement = await connectSocket(ctx)
+    const received = new Promise<string>((resolve) => replacement.once('message', (d) => resolve(d.toString())))
+    sendJson(replacement, {
+      type: 'worker:hello',
+      workerId: 'w1',
+      capabilities: { runners: ['claude'], version: '2' },
+      activeRunIds: [],
+    })
+    await new Promise((r) => setTimeout(r, 50))
+    release()
+    expect(JSON.parse(await received)).toMatchObject({ type: 'run:assign', spec: SPEC })
+    sendJson(replacement, { type: 'run:started', runId: SPEC.runId, sequence: 1 })
+    await started
+  })
+
+  it('rejects an unnamed dispatch at once when the chosen worker dropped', async () => {
+    const worker = await connectWorker(ctx)
+    const started = ctx.controlPlane.assign(SPEC, sink)
+    const rejected = expect(started).rejects.toThrow('Worker w1 disconnected')
+    worker.ws.terminate()
+    await waitDisconnected(ctx)
+    release()
+    await rejected
+  })
+
+  it.each(['cancelAssignTo', 'stop'] as const)('%s reaches a dispatch that is not registered yet', async (how) => {
+    const worker = await connectWorker(ctx)
+    const started = ctx.controlPlane.assignTo('w1', SPEC, sink)
+    const rejected = expect(started).rejects.toThrow(how === 'stop' ? /shutting down/ : /gave up/)
+    if (how === 'stop') ctx.controlPlane.stop()
+    else ctx.controlPlane.cancelAssignTo('w1', new Error('gave up'))
+    await rejected
+    release()
+    expect(await nextOrTimeout(worker.next, 60)).toBe('timeout')
+    expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
+  })
+})
+
 describe('WorkerControlPlane malformed frames', () => {
   it('drops only the offending connection when a worker sends an invalid WebSocket frame', async () => {
     const ctx = await startServer({ reconnectTimeoutMs: 100 })
