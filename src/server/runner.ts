@@ -1,6 +1,6 @@
 import * as fs from 'fs'
 import * as path from 'path'
-import type { ExecutionRun, RunEvent, RunUsage, TriggerContext, RunnerType, Repository } from '../shared/types'
+import type { AgentConfig, ExecutionRun, RunEvent, RunUsage, TriggerContext, RunnerType, Repository } from '../shared/types'
 import type { RunSpec, WorkspaceSpec, WorkerEventSink, WorkerHandle } from '../shared/worker'
 import { summarizeEvent } from '../shared/runEvents'
 import { formatRunMetering, mergeRunUsage } from '../shared/usage'
@@ -32,6 +32,7 @@ import { buildTriggeredPrompt } from './triggers/promptBuilder'
 import { createRunEventHandlers } from './runEventSink'
 import { resolveRunLogMaxBytes } from './runDeliveryLog'
 import { reporter } from './observability'
+import { AgentBusyError, type RunOwner } from './agentBusy'
 import { getWorkerFactory } from './workers'
 
 /**
@@ -110,6 +111,7 @@ interface ActiveRun {
   workspacePath: string
   /** The agent this run belongs to — used to enforce one live run per agent. */
   agentId: string
+  startedAt: number
 }
 
 // Active runs keyed by runId
@@ -125,14 +127,63 @@ const startingRuns = new Map<string, BroadcastFn>()
 /** Runs stopped while their worker was still attaching; cancelled once it attaches. */
 const stopRequestedWhileStarting = new Set<string>()
 
-/** Whether an agent already has a run executing on this pod. One streaming run
- *  per agent at a time: a second concurrent run would double the (multi-GB)
- *  worktree footprint and race the same workspace. */
-export function hasActiveRunForAgent(agentId: string): boolean {
-  for (const r of activeProcesses.values()) {
-    if (r.agentId === agentId) return true
+/** Runs from the previous server process whose remote worker may still reconnect.
+ *  Set by runRecovery, which imports this module. */
+let isRunReconnecting: (runId: string) => boolean = () => false
+export function setReconnectingRunLookup(lookup: (runId: string) => boolean): void {
+  isRunReconnecting = lookup
+}
+
+function runOwner(runId: string): RunOwner {
+  if (activeProcesses.has(runId)) return 'executing'
+  if (startingRuns.has(runId)) return 'starting'
+  if (isRunReconnecting(runId)) return 'reconnecting'
+  return 'none'
+}
+
+/** Agents with a start in flight that has no run record yet, mapped to when it began. */
+const claimedAgents = new Map<string, number>()
+
+/**
+ * Reserve an agent for one start. Loading the repo and minting its token take
+ * seconds between checking for a running run and recording the new one, long
+ * enough for a second trigger to pass the same check. Claiming before the first
+ * await closes that gap; once the run record exists it does the blocking.
+ */
+function claimAgent(agentId: string, agentName: string): () => void {
+  const claimedAt = claimedAgents.get(agentId)
+  if (claimedAt !== undefined) {
+    throw new AgentBusyError(agentName, { startedAt: claimedAt, owner: 'starting' })
   }
-  return false
+  claimedAgents.set(agentId, Date.now())
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    claimedAgents.delete(agentId)
+  }
+}
+
+/**
+ * One streaming run per agent at a time: a second concurrent run would double
+ * the (multi-GB) worktree footprint and race the same workspace. Checked against
+ * this process and the database, which also covers runs awaiting recovery.
+ */
+async function assertAgentIdle(agentId: string, agentName: string): Promise<void> {
+  for (const [runId, active] of activeProcesses) {
+    if (active.agentId !== agentId) continue
+    throw new AgentBusyError(agentName, { runId, startedAt: active.startedAt, owner: 'executing' })
+  }
+  let running = await getRunningRunForAgent(agentId)
+  // The run may have finished between the read and the ownership check, which
+  // would make a healthy run look abandoned.
+  if (running && runOwner(running.id) === 'none') running = await getRunningRunForAgent(agentId)
+  if (!running) return
+  throw new AgentBusyError(agentName, {
+    runId: running.id,
+    startedAt: running.startedAt,
+    owner: runOwner(running.id),
+  })
 }
 
 /** Workspace dirs of runs currently executing on this pod. The data-dir sweeper
@@ -547,6 +598,7 @@ export function createRunOrchestration(opts: {
         finalize: finalizeRun,
         workspacePath: workspacePath ?? '',
         agentId,
+        startedAt: run.startedAt,
       })
     },
     abort: () => {
@@ -660,15 +712,25 @@ export async function startRunServer(
   const agent = await getAgent(agentId)
   if (!agent) throw new Error(`Agent ${agentId} not found`)
 
-  // One live run per agent: reject a second concurrent start rather than spin up
-  // another multi-GB worktree racing the same agent. Checked both against this
-  // pod's active set (fast path) and the DB (holds across factories and pods).
-  if (hasActiveRunForAgent(agentId) || (await getRunningRunForAgent(agentId))) {
-    throw new Error(
-      `Agent "${agent.name || agentId}" already has a run in progress. ` +
-        `Stop it before starting another.`
-    )
+  const releaseAgent = claimAgent(agentId, agent.name || agentId)
+  try {
+    await assertAgentIdle(agentId, agent.name || agentId)
+    return await startClaimedRun(agent, releaseAgent, broadcast, triggerContext, startedBy, options)
+  } finally {
+    releaseAgent()
   }
+}
+
+/** Start a run for an agent this call has claimed. */
+async function startClaimedRun(
+  agent: AgentConfig,
+  releaseAgent: () => void,
+  broadcast: BroadcastFn,
+  triggerContext: TriggerContext | undefined,
+  startedBy: string | undefined,
+  options: StartRunOptions
+): Promise<ExecutionRun> {
+  const agentId = agent.id
 
   // 2. Determine the workspace spec: repo worktree (local factory, off the
   //    server-side bare clone) > repo clone (remote workers, fresh from the
@@ -755,14 +817,15 @@ export async function startRunServer(
 
   const actingUserId = startedBy ?? agent.ownerId ?? DEV_USER_ID
 
-  // 3. Create run record (log path updated once we have the runId;
-  //    workspacePath updated once the worker resolves it).
-  const runRecord = await createRun({
+  // 3. Create run record (workspacePath updated once the worker resolves it).
+  const newRunId = crypto.randomUUID()
+  const run = await createRun({
+    id: newRunId,
     agentId,
     status: 'running',
     startedAt: Date.now(),
     workspacePath: undefined,
-    logPath: path.join(LOGS_DIR, `__pending__.jsonl`), // placeholder
+    logPath: path.join(LOGS_DIR, `${newRunId}.jsonl`),
     exitCode: undefined,
     endedAt: undefined,
     durationMs: undefined,
@@ -771,9 +834,11 @@ export async function startRunServer(
     workerKind: factory.kind,
   })
 
-  const runId = runRecord.id
-  const realLogPath = path.join(LOGS_DIR, `${runId}.jsonl`)
-  await updateRun(runId, { logPath: realLogPath })
+  const runId = run.id
+  // Marked as starting in the same tick the record becomes visible to this
+  // process, so the run never looks abandoned to a competing start.
+  startingRuns.set(runId, broadcast)
+  releaseAgent()
 
   // 4. Materialize the MCP config content (global merge + OAuth tokens + env
   //    expansion) for the RunSpec. This can throw (e.g. an MCP OAuth token that
@@ -788,6 +853,7 @@ export async function startRunServer(
       actingUserId
     ))
   } catch (err) {
+    startingRuns.delete(runId)
     const msg = err instanceof Error ? err.message : String(err)
     appendRunLog(runId, `Failed to prepare run: ${msg}`)
     cleanupRun(runId, undefined, false)
@@ -797,7 +863,6 @@ export async function startRunServer(
     throw err
   }
 
-  const run = { ...runRecord, logPath: realLogPath }
   const orch = createRunOrchestration({ run, broadcast, runner: agent.runner })
 
   // Surface a broken push credential into the run log so it's attributable at a
@@ -829,7 +894,6 @@ export async function startRunServer(
   }
 
   const attachWorker = async (): Promise<ExecutionRun> => {
-    startingRuns.set(runId, broadcast)
     try {
       let handle: WorkerHandle
       try {
@@ -911,7 +975,18 @@ export async function stopRun(runId: string): Promise<void> {
       }
       return
     }
-    console.warn(`[server/runner] stopRun called for unknown runId: ${runId}`)
+    if (isRunReconnecting(runId)) {
+      console.warn(`[server/runner] stopRun: run ${runId} is waiting for its worker to reconnect`)
+      return
+    }
+    // Nothing here owns the run. If its record still says `running`, closing it
+    // is the only way short of a restart to let the agent start again.
+    const orphan = await getRun(runId)
+    if (orphan?.status === 'running') {
+      const endedAt = Date.now()
+      await updateRunIfRunning(runId, { status: 'stopped', endedAt, durationMs: endedAt - orphan.startedAt })
+    }
+    console.warn(`[server/runner] stopRun called for a run this process does not own: ${runId}`)
     return
   }
 

@@ -68,11 +68,11 @@ export async function getRun(id: string): Promise<ExecutionRun | null> {
 }
 
 export async function createRun(
-  data: Omit<ExecutionRun, 'id'>
+  data: Omit<ExecutionRun, 'id'> & { id?: string }
 ): Promise<ExecutionRun> {
-  const id = crypto.randomUUID()
+  const id = data.id ?? crypto.randomUUID()
 
-  await getDb().insert(runs).values({
+  const rows = await getDb().insert(runs).values({
     id,
     agentId: data.agentId,
     status: data.status,
@@ -87,11 +87,10 @@ export async function createRun(
     workerKind: data.workerKind ?? null,
     workerId: data.workerId ?? null,
     usage: data.usage ? JSON.stringify(data.usage) : null,
-  })
+  }).returning()
 
-  const created = await getRun(id)
-  if (!created) throw new Error(`Failed to create run with id ${id}`)
-  return created
+  if (rows.length === 0) throw new Error(`Failed to create run with id ${id}`)
+  return rowToExecutionRun(rows[0])
 }
 
 function toUpdateValues(data: Partial<Omit<ExecutionRun, 'id'>>): Partial<typeof runs.$inferInsert> {

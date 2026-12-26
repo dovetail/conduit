@@ -18,6 +18,7 @@ import {
   createRunOrchestration,
   getActiveRunIds,
   notifyRunFinalized,
+  setReconnectingRunLookup,
   type BroadcastFn,
 } from './runner'
 import { reporter } from './observability'
@@ -58,6 +59,8 @@ interface PendingExpiry {
 const recoveredBindings = new Map<string, RecoverableRunBinding>()
 const pendingExpiry = new Map<string, PendingExpiry>()
 let activeReconcile: OrphanReconcileHandle | null = null
+
+setReconnectingRunLookup((runId) => pendingExpiry.has(runId))
 
 function recoverableKindSet(kinds?: readonly string[]): Set<string> {
   return new Set(kinds ?? DEFAULT_RECOVERABLE_KINDS)
