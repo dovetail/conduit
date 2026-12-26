@@ -1073,12 +1073,13 @@ export class WorkerControlPlane {
   /**
    * Give up on a terminal frame that never became durable. The worker is told
    * so it stops retrying and exits visibly non-zero rather than idling for the
-   * lifetime of its task, and the run is failed through the normal path.
+   * lifetime of its task. Because the terminal result was already passed to the
+   * sink (and the runner retries persisting that true status itself), we drop
+   * the assignment instead of synthesizing a 'failed' outcome.
    */
   private abandonTerminalDelivery(a: Assignment): void {
     const runId = a.spec.runId
     if (this.runs.get(runId) !== a) return
-    this.clearExitRedrive(a)
     const windowMs = this.reconnectTimeoutMs
     console.error(
       `[worker-control] Could not persist the terminal result for run ${runId} ` +
@@ -1087,10 +1088,28 @@ export class WorkerControlPlane {
     if (this.isLiveSocket(a.ws)) {
       this.sendOn(a.ws, { type: 'run:reject', runId, reason: REJECT_REASON })
     }
+    if (a.receivedExit) {
+      this.dropReceivedExit(a)
+      return
+    }
     this.failDetachedAssignment(
       a,
       `terminal result could not be persisted within ${windowMs}ms`
     )
+  }
+
+  /**
+   * Drop an assignment whose terminal outcome was already handed to the sink.
+   * The runner retries saving the true status on its own; synthesizing a
+   * failure here would overwrite a completed run with 'failed'.
+   */
+  private dropReceivedExit(a: Assignment): void {
+    const runId = a.spec.runId
+    if (this.runs.get(runId) !== a) return
+    this.clearReconnectTimer(a)
+    this.clearExitRedrive(a)
+    clearTimeout(a.timeout)
+    this.runs.delete(runId)
   }
 
   private clearExitRedrive(a: Assignment): void {
@@ -1345,6 +1364,10 @@ export class WorkerControlPlane {
   private failDetachedAssignment(a: Assignment, reason: string): void {
     const runId = a.spec.runId
     if (this.runs.get(runId) !== a) return
+    if (a.receivedExit) {
+      this.dropReceivedExit(a)
+      return
+    }
     this.clearReconnectTimer(a)
     this.clearExitRedrive(a)
     clearTimeout(a.timeout)
@@ -1538,6 +1561,10 @@ export class WorkerControlPlane {
       if (a.workerId !== workerId) continue
       if (opts.ws && a.ws !== opts.ws) continue
       if (a.exitInFlight) continue
+      if (a.receivedExit) {
+        this.dropReceivedExit(a)
+        continue
+      }
       const err = new Error(`Worker ${workerId} ${reason}`)
       reporter.captureMessage(err.message, 'warning', {
         tags: { component: 'worker-control', workerId, runId },

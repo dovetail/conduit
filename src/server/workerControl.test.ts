@@ -34,6 +34,7 @@ import {
 } from './runDeliveryLog'
 
 import { DEFAULT_GIT_TIMEOUT_MS } from './gitOps'
+import { reporter } from './observability'
 
 const TOKEN = 'test-worker-token'
 
@@ -1516,6 +1517,7 @@ describe('WorkerControlPlane detach, rebind, and idempotent ACK', () => {
   }): Promise<{
     worker: { ws: WebSocket; next: (timeoutMs?: number) => Promise<ServerToWorkerMessage> }
     attempts: string[]
+    events: string[]
     exitFrame: Record<string, unknown>
   }> {
     await ctx.close()
@@ -1527,9 +1529,12 @@ describe('WorkerControlPlane detach, rebind, and idempotent ACK', () => {
     })
     const worker = await connectWorker(ctx, { workerId: 'w1' })
     const attempts: string[] = []
+    const events: string[] = []
     let remainingFailures = opts.failTimes
     const handlePromise = ctx.controlPlane.assign(SPEC, {
-      onEvent: () => {},
+      onEvent: (ev) => {
+        if (ev.text) events.push(ev.text)
+      },
       onExit: async (status) => {
         attempts.push(status)
         if (remainingFailures > 0) {
@@ -1546,6 +1551,7 @@ describe('WorkerControlPlane detach, rebind, and idempotent ACK', () => {
     return {
       worker,
       attempts,
+      events,
       exitFrame: {
         type: 'run:exit',
         runId: SPEC.runId,
@@ -1585,43 +1591,142 @@ describe('WorkerControlPlane detach, rebind, and idempotent ACK', () => {
     expect(attempts).toEqual(['completed', 'completed'])
   })
 
-  it('bounds the re-drive by the delivery window, then rejects the delivery without ever ACKing', async () => {
-    const { worker, attempts, exitFrame } = await startRunWithFailingExit({
-      failTimes: Number.POSITIVE_INFINITY,
-      plane: { reconnectTimeoutMs: 400, exitRetryInitialDelayMs: 50, exitRetryMaxDelayMs: 100 },
-    })
+  it('bounds the re-drive by the delivery window, then rejects the delivery without ever ACKing or failing the run', async () => {
+    const captureWarning = vi.spyOn(reporter, 'captureMessage')
+    try {
+      const { worker, attempts, events, exitFrame } = await startRunWithFailingExit({
+        failTimes: Number.POSITIVE_INFINITY,
+        plane: { reconnectTimeoutMs: 400, exitRetryInitialDelayMs: 50, exitRetryMaxDelayMs: 100 },
+      })
 
-    worker.ws.send(JSON.stringify(exitFrame))
-    const seen: ServerToWorkerMessage[] = []
-    const startedAt = Date.now()
-    for (;;) {
-      const msg = await nextOrTimeout(worker.next, 1_500)
-      if (msg === 'timeout') throw new Error(`no terminal outcome; saw ${JSON.stringify(seen)}`)
-      seen.push(msg)
-      if (msg.type === 'run:reject') break
-      // A real worker only resends when told to.
-      if (msg.type === 'run:resume') worker.ws.send(JSON.stringify(exitFrame))
+      worker.ws.send(JSON.stringify(exitFrame))
+      const seen: ServerToWorkerMessage[] = []
+      const startedAt = Date.now()
+      for (;;) {
+        const msg = await nextOrTimeout(worker.next, 1_500)
+        if (msg === 'timeout') throw new Error(`no terminal outcome; saw ${JSON.stringify(seen)}`)
+        seen.push(msg)
+        if (msg.type === 'run:reject') break
+        // A real worker only resends when told to.
+        if (msg.type === 'run:resume') worker.ws.send(JSON.stringify(exitFrame))
+      }
+      const elapsed = Date.now() - startedAt
+
+      const resumes = seen.filter((m) => m.type === 'run:resume')
+      expect(resumes.length).toBeGreaterThanOrEqual(2) // it really retried
+      expect(resumes.length).toBeLessThanOrEqual(12) // ...without hot-looping
+      expect(elapsed).toBeGreaterThanOrEqual(300) // bounded by the window, not instant
+      expect(seen.filter((m) => m.type === 'run:ack')).toEqual([])
+      // The run already completed: stop redelivery without synthesizing a failure
+      // or warning of loss — the runner retries saving the true status itself.
+      expect(attempts).toEqual(Array(resumes.length + 1).fill('completed'))
+      expect(events).toEqual([])
+      expect(captureWarning).not.toHaveBeenCalled()
+
+      const reject = seen.at(-1) as { type: string; runId: string; reason: string }
+      expect(reject.runId).toBe(SPEC.runId)
+      expect(reject.reason).not.toMatch(/db|database|sql/i)
+
+      // Nothing is left running: no assignment, no timer, and no late ACK.
+      expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
+      worker.ws.send(JSON.stringify(exitFrame))
+      expect(await nextOrTimeout(worker.next, 300)).toBe('timeout')
+    } finally {
+      captureWarning.mockRestore()
     }
-    const elapsed = Date.now() - startedAt
+  })
 
-    const resumes = seen.filter((m) => m.type === 'run:resume')
-    expect(resumes.length).toBeGreaterThanOrEqual(2) // it really retried
-    expect(resumes.length).toBeLessThanOrEqual(12) // ...without hot-looping
-    expect(elapsed).toBeGreaterThanOrEqual(300) // bounded by the window, not instant
-    expect(seen.filter((m) => m.type === 'run:ack')).toEqual([])
-    // One finalize per delivery (the original plus each resend), then the run is
-    // failed through the normal path so it cannot sit "running" forever.
-    expect(attempts.filter((s) => s === 'completed')).toHaveLength(resumes.length + 1)
-    expect(attempts.at(-1)).toBe('failed')
+  it('does not turn an already-received exit into failed when the socket drops and the reconnect window lapses', async () => {
+    const captureWarning = vi.spyOn(reporter, 'captureMessage')
+    try {
+      const { worker, attempts, events, exitFrame } = await startRunWithFailingExit({
+        failTimes: Number.POSITIVE_INFINITY,
+        plane: { reconnectTimeoutMs: 120, exitRetryInitialDelayMs: 500 },
+      })
 
-    const reject = seen.at(-1) as { type: string; runId: string; reason: string }
-    expect(reject.runId).toBe(SPEC.runId)
-    expect(reject.reason).not.toMatch(/db|database|sql/i)
+      worker.ws.send(JSON.stringify(exitFrame))
+      await vi.waitFor(() => expect(attempts).toEqual(['completed']))
 
-    // Nothing is left running: no assignment, no timer, and no late ACK.
-    expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
-    worker.ws.send(JSON.stringify(exitFrame))
-    expect(await nextOrTimeout(worker.next, 300)).toBe('timeout')
+      worker.ws.terminate()
+      await waitDisconnected(ctx)
+      await vi.waitFor(() => expect(ctx.controlPlane.activeAssignmentCount).toBe(0))
+      await new Promise((r) => setTimeout(r, 150))
+
+      expect(attempts).toEqual(['completed'])
+      expect(events).toEqual([])
+      expect(captureWarning).not.toHaveBeenCalled()
+    } finally {
+      captureWarning.mockRestore()
+    }
+  })
+
+  it('does not turn an already-received exit into failed when the socket drops mid-save and the save fails', async () => {
+    const captureWarning = vi.spyOn(reporter, 'captureMessage')
+    try {
+      await ctx.close()
+      ctx = await startServer({ reconnectTimeoutMs: 120, logsDir, exitRetryInitialDelayMs: 500 })
+      const worker = await connectWorker(ctx, { workerId: 'w1' })
+      const attempts: string[] = []
+      const events: string[] = []
+      let failSave!: () => void
+      const firstSave = new Promise<void>((_, reject) => (failSave = () => reject(new Error('db down'))))
+      const handlePromise = ctx.controlPlane.assign(SPEC, {
+        onEvent: (ev) => {
+          if (ev.text) events.push(ev.text)
+        },
+        onExit: async (status) => {
+          attempts.push(status)
+          await firstSave
+        },
+      })
+      void handlePromise.catch(() => {})
+      await worker.next()
+      worker.ws.send(JSON.stringify({ type: 'run:started', runId: SPEC.runId, sequence: 1 }))
+      expect(await worker.next()).toEqual({ type: 'run:ack', runId: SPEC.runId, sequence: 1 })
+      await handlePromise
+
+      worker.ws.send(
+        JSON.stringify({ type: 'run:exit', runId: SPEC.runId, sequence: 2, status: 'completed', exitCode: 0 })
+      )
+      await vi.waitFor(() => expect(attempts).toEqual(['completed']))
+
+      worker.ws.terminate()
+      await waitDisconnected(ctx)
+      failSave()
+
+      await vi.waitFor(() => expect(ctx.controlPlane.activeAssignmentCount).toBe(0))
+      await new Promise((r) => setTimeout(r, 150))
+
+      expect(attempts).toEqual(['completed'])
+      expect(events).toEqual([])
+      expect(captureWarning).not.toHaveBeenCalled()
+    } finally {
+      captureWarning.mockRestore()
+    }
+  })
+
+  it('does not turn an already-received exit into failed on a protocol close', async () => {
+    const captureWarning = vi.spyOn(reporter, 'captureMessage')
+    try {
+      const { worker, attempts, events, exitFrame } = await startRunWithFailingExit({
+        failTimes: Number.POSITIVE_INFINITY,
+        plane: { reconnectTimeoutMs: 500, exitRetryInitialDelayMs: 500 },
+      })
+
+      worker.ws.send(JSON.stringify(exitFrame))
+      await vi.waitFor(() => expect(attempts).toEqual(['completed']))
+
+      // Malformed JSON triggers protocolClose -> failRunsOfWorker.
+      worker.ws.send('{not valid json')
+      await waitDisconnected(ctx)
+      await vi.waitFor(() => expect(ctx.controlPlane.activeAssignmentCount).toBe(0))
+
+      expect(attempts).toEqual(['completed'])
+      expect(events).toEqual([])
+      expect(captureWarning).not.toHaveBeenCalled()
+    } finally {
+      captureWarning.mockRestore()
+    }
   })
 
   it('waits for a finalize that is still in flight rather than rejecting a frame it may yet ACK', async () => {
@@ -2388,19 +2493,26 @@ describe('WorkerControlPlane.workerTerminated', () => {
     }
   )
 
-  it('gives up on a received exit that can never be saved', async () => {
-    ctx = await startServer({ exitRetryInitialDelayMs: 20, reconnectTimeoutMs: 150 })
-    const { worker, seen } = await startRun((status) => {
-      if (status === 'completed') throw new Error('db down')
-    })
-    sendExit(worker)
-    await vi.waitFor(() => expect(seen.exits.length).toBeGreaterThan(0))
-    worker.ws.terminate()
-    await waitDisconnected(ctx)
-    ctx.controlPlane.workerTerminated('w1', REASON)
-    await vi.waitFor(() => expect(seen.exits.at(-1)).toBe('failed'))
-    expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
-    expect(seen.events).toHaveLength(1)
+  it('gives up on a received exit that can never be saved without turning it into failed', async () => {
+    const captureWarning = vi.spyOn(reporter, 'captureMessage')
+    try {
+      ctx = await startServer({ exitRetryInitialDelayMs: 20, reconnectTimeoutMs: 150 })
+      const { worker, seen } = await startRun((status) => {
+        if (status === 'completed') throw new Error('db down')
+      })
+      sendExit(worker)
+      await vi.waitFor(() => expect(seen.exits.length).toBeGreaterThan(0))
+      worker.ws.terminate()
+      await waitDisconnected(ctx)
+      ctx.controlPlane.workerTerminated('w1', REASON)
+      await vi.waitFor(() => expect(ctx.controlPlane.activeAssignmentCount).toBe(0))
+      await settle(100)
+      expect(seen.exits.every((status) => status === 'completed')).toBe(true)
+      expect(seen.events).toEqual([])
+      expect(captureWarning).not.toHaveBeenCalled()
+    } finally {
+      captureWarning.mockRestore()
+    }
   })
 })
 
