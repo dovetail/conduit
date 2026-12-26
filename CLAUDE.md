@@ -161,10 +161,14 @@ cancels still-active execution and exits non-zero.
 assignments that have not started (including ones still preparing, which have no
 `workerId` recorded to recover by); started remote/eks/fargate runs stay
 `running` in the database (`WorkerControlPlane.stop()` never touches their
-sinks) and the Fargate factory stops only tasks whose worker never started the
-run. During a rolling deploy of the *server*, in-flight remote runs therefore
-survive: the worker reconnects to the replacement and replays from the durable
-cursor.
+sinks) and the Fargate/EKS factories stop or delete only tasks/Jobs whose worker
+never started the run (waiting for any in-flight launch within an 8s deadline).
+Before flushing error reports, shutdown awaits held retry notices and failed
+unstarted-run notices (up to 11s, above the 10s per-request publish timeout),
+keeping the worst-case shutdown under Kubernetes' default 30s grace
+(8s factory + 11s notices + 2s reporter flush + 6s HTTP drain = 27s). During a
+rolling deploy of the *server*, in-flight remote runs therefore survive: the
+worker reconnects to the replacement and replays from the durable cursor.
 
 **Worker shutdown is not a delivery guarantee.** A worker's `SIGINT`/`SIGTERM`
 cancel active runs and exit; they do not wait for unacked frames to drain. A `SIGTERM`
@@ -174,9 +178,11 @@ fails when the lease lapses. Drain worker pods by stopping new assignment and
 waiting for runs to finish, not by relying on the shutdown path.
 
 **Server replacement**: startup reconciliation still fails `local` / missing-kind
-orphans immediately. Remote/eks/fargate runs with a recorded `workerId` stay
-`running` until a matching worker reconnects or the reconnect window elapses.
-Unadopted remotes fail with
+orphans immediately (retrying every 30s if the database rejects the write, until
+stopped). Remote/eks/fargate runs with a recorded `workerId` stay `running`
+until a matching worker reconnects or the reconnect window elapses (adoption is
+refused while expiry is committing, and remains possible later if the expiry
+write fails). Unadopted remotes fail with
 `Run did not finish — remote worker did not reconnect within <ms>ms after the Conduit server restarted.`
 (not the in-process detach reason). Runs failed this way record `lastLine` and
 duration, broadcast, and publish the failure notice once (`failOrphanedRun`).
