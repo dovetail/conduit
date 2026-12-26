@@ -790,6 +790,32 @@ describe('WorkerControlPlane', () => {
     await expect(assigned).resolves.toBe('none')
   }, 400)
 
+  it('requestCancel rejects a pending assignTo waiter by runId so a late worker never receives run:assign', async () => {
+    const cancelled = ctx.controlPlane.assignTo(
+      'fargate-run-1',
+      SPEC,
+      { onEvent: () => {}, onExit: () => {} },
+      2_000
+    )
+    const otherSpec = { ...SPEC, runId: 'run-2' }
+    const kept = ctx.controlPlane.assignTo(
+      'fargate-run-2',
+      otherSpec,
+      { onEvent: () => {}, onExit: () => {} },
+      2_000
+    )
+    ctx.controlPlane.requestCancel(SPEC.runId)
+    await expect(cancelled).rejects.toThrow(/run-1.*cancelled/i)
+
+    const late = await connectWorker(ctx, { workerId: 'fargate-run-1' })
+    expect(await nextOrTimeout(late.next, 80)).toBe('timeout')
+
+    const other = await connectWorker(ctx, { workerId: 'fargate-run-2' })
+    expect(await other.next(500)).toMatchObject({ type: 'run:assign', spec: otherSpec })
+    sendJson(other.ws, { type: 'run:started', runId: otherSpec.runId, sequence: 1 })
+    await kept
+  }, 1_000)
+
   it('fails a pending assignment (not yet started) when the worker disconnects', async () => {
     const worker = await connectWorker(ctx)
     const handlePromise = ctx.controlPlane.assign(SPEC, { onEvent: () => {}, onExit: () => {} })
@@ -2769,17 +2795,23 @@ describe('WorkerControlPlane dispatch while the worker connection changes', () =
     await rejected
   })
 
-  it.each(['cancelAssignTo', 'stop'] as const)('%s reaches a dispatch that is not registered yet', async (how) => {
-    const worker = await connectWorker(ctx)
-    const started = ctx.controlPlane.assignTo('w1', SPEC, sink)
-    const rejected = expect(started).rejects.toThrow(how === 'stop' ? /shutting down/ : /gave up/)
-    if (how === 'stop') ctx.controlPlane.stop()
-    else ctx.controlPlane.cancelAssignTo('w1', new Error('gave up'))
-    await rejected
-    release()
-    expect(await nextOrTimeout(worker.next, 60)).toBe('timeout')
-    expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
-  })
+  it.each(['cancelAssignTo', 'requestCancel', 'stop'] as const)(
+    '%s reaches a dispatch that is not registered yet',
+    async (how) => {
+      const worker = await connectWorker(ctx)
+      const started = ctx.controlPlane.assignTo('w1', SPEC, sink)
+      const pattern =
+        how === 'stop' ? /shutting down/ : how === 'requestCancel' ? /run-1.*cancelled/i : /gave up/
+      const rejected = expect(started).rejects.toThrow(pattern)
+      if (how === 'stop') ctx.controlPlane.stop()
+      else if (how === 'requestCancel') ctx.controlPlane.requestCancel(SPEC.runId)
+      else ctx.controlPlane.cancelAssignTo('w1', new Error('gave up'))
+      await rejected
+      release()
+      expect(await nextOrTimeout(worker.next, 60)).toBe('timeout')
+      expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
+    }
+  )
 })
 
 describe('WorkerControlPlane malformed frames', () => {

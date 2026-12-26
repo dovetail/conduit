@@ -243,13 +243,14 @@ export class WorkerControlPlane {
   private waiters = new Map<
     string,
     {
+      runId: string
       resolve: (worker: ConnectedWorker) => void
       reject: (err: Error) => void
       timer: NodeJS.Timeout
     }
   >()
   /** Runs picked up for a worker but not sent yet: their delivery log is opening. */
-  private dispatching = new Set<{ workerId: string; abort: (err: Error) => void }>()
+  private dispatching = new Set<{ workerId: string; runId: string; abort: (err: Error) => void }>()
   private leaseTimer: NodeJS.Timeout
   private readonly assignTimeoutMs: number
   private readonly prepareTimeoutMs: number
@@ -372,6 +373,7 @@ export class WorkerControlPlane {
         reject(new Error(`Worker ${workerId} did not connect within ${timeoutMs}ms`))
       }, timeoutMs)
       this.waiters.set(workerId, {
+        runId: spec.runId,
         resolve: (worker) => {
           clearTimeout(timer)
           this.waiters.delete(workerId)
@@ -471,7 +473,7 @@ export class WorkerControlPlane {
     const workerId = picked.workerId
     let abort!: (err: Error) => void
     const aborted = new Promise<never>((_, reject) => (abort = reject))
-    const dispatch = { workerId, abort }
+    const dispatch = { workerId, runId, abort }
     this.dispatching.add(dispatch)
     let log: DeliveryLogWriter
     try {
@@ -604,8 +606,18 @@ export class WorkerControlPlane {
     }
   }
 
-  /** Cancel a run on its worker: now if it is connected, otherwise when it reconnects. */
+  /**
+   * Cancel a run: reject any pending waiter or in-flight dispatch so it is
+   * never assigned, or send run:cancel to its worker (now, or on reconnect).
+   */
   requestCancel(runId: string): void {
+    const err = new Error(`Run ${runId} was cancelled`)
+    for (const waiter of [...this.waiters.values()]) {
+      if (waiter.runId === runId) waiter.reject(err)
+    }
+    for (const d of [...this.dispatching]) {
+      if (d.runId === runId) d.abort(err)
+    }
     const a = this.runs.get(runId)
     if (!a) return
     a.cancelRequested = true
