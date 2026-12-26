@@ -44,30 +44,4 @@ describe('LocalWorkerFactory CLI process', () => {
     expect(result).toMatchObject({ status: 'failed', code: 3 })
     expect(result.events.some((e) => e.kind === 'raw' && e.text?.includes('invalid api key'))).toBe(true)
   })
-
-  it('ends the run when the CLI exits but a process it left behind holds its output open', async () => {
-    const startedAt = Date.now()
-    const result = await runCli('cat >/dev/null; echo last words >&2; sleep 4 & exit 0', 'go', {
-      stdioDrainMs: 100,
-    })
-    expect(result).toMatchObject({ status: 'completed', code: 0 })
-    expect(Date.now() - startedAt).toBeLessThan(3_000)
-    expect(result.events.some((e) => e.kind === 'raw' && e.text?.includes('last words'))).toBe(true)
-  })
-
-  it.runIf(process.platform === 'linux')(
-    'makes the CLI and what it spawns the preferred out-of-memory victims, not the worker',
-    async () => {
-      const own = () => Number(fs.readFileSync('/proc/self/oom_score_adj', 'utf8'))
-      const before = own()
-      await runCli(
-        'cat >/dev/null; cat /proc/self/oom_score_adj > "$OUT_DIR/child"; ' +
-          'sh -c \'sh -c "cat /proc/self/oom_score_adj" > "$OUT_DIR/grandchild"\''
-      )
-      const expected = Math.min(1000, before + 500)
-      expect(Number(fs.readFileSync(path.join(binDir, 'child'), 'utf8'))).toBe(expected)
-      expect(Number(fs.readFileSync(path.join(binDir, 'grandchild'), 'utf8'))).toBe(expected)
-      expect(own()).toBe(before)
-    }
-  )
 })

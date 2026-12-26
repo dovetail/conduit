@@ -276,6 +276,10 @@ export class LocalWorkerFactory implements WorkerFactory {
       // Write prompt to stdin — avoids --mcp-config <configs...> greedily
       // consuming the prompt as an additional config path argument.
       if (proc.stdin) {
+        // A CLI that quits before reading its prompt (rejected key, bad flag)
+        // breaks this pipe. Its exit code and stderr tell the story; unhandled,
+        // the pipe error would take the whole worker down instead.
+        proc.stdin.on('error', () => {})
         proc.stdin.write(prompt)
         proc.stdin.end()
       }
