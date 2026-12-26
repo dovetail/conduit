@@ -27,6 +27,8 @@ import {
   resolveWorkerReconnectTimeoutMs,
 } from '../shared/workerControl'
 import { reporter } from './observability'
+import { redactCredentials } from './gitOps'
+import { redactFailureLastLine } from './runFailure'
 import { LOGS_DIR } from '../main/utils/paths'
 import {
   openDeliveryLog,
@@ -75,7 +77,7 @@ function parsePositiveMs(raw: string | undefined, fallback: number): number {
 }
 
 function startFailure(workerId: string, msg: WorkerRunExitMessage): Error {
-  const detail = msg.error ? `: ${msg.error}` : ''
+  const detail = msg.error ? `: ${redactFailureLastLine(redactCredentials(msg.error))}` : ''
   return new Error(`Worker ${workerId} failed to start run ${msg.runId} (status: ${msg.status})${detail}`)
 }
 

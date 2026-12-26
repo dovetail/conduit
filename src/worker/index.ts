@@ -43,7 +43,8 @@ import { startRunMemoryWatch } from '../server/memoryPressure'
 import { deleteMcpConfig } from '../main/utils/mcpConfigFile'
 import { deleteClaudeConfig } from '../main/utils/claudeConfig'
 import { deleteWorkspace } from '../main/execution/workspace'
-import { removeWorktree } from '../server/gitOps'
+import { redactCredentials, removeWorktree } from '../server/gitOps'
+import { redactFailureLastLine } from '../server/runFailure'
 import { isWorkerOneShot, startOneShotIdleWatchdog } from './oneShot'
 import { createEventFlushQueue } from './eventFlush'
 import { createReliableDeliveryQueue, type ReliableDeliveryQueue } from './reliableDelivery'
@@ -356,11 +357,12 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
   } catch (err) {
     // Prep failed (clone, config write, spawn args) — the factory rolled back
     // its partial work; tell the server so the run is marked failed.
-    console.error(`[worker] Failed to start run ${runId}:`, err)
+    const reason = err instanceof Error ? err.message : String(err)
+    const redacted = redactFailureLastLine(redactCredentials(reason)).slice(0, START_ERROR_MAX_CHARS)
+    console.error(`[worker] Failed to start run ${runId}: ${redacted}`)
     if (cancelled) return
     preparing.delete(runId)
-    const reason = err instanceof Error ? err.message : String(err)
-    await end('failed', null, reason.slice(0, START_ERROR_MAX_CHARS))
+    await end('failed', null, redacted)
   }
 }
 

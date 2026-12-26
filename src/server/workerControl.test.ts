@@ -779,6 +779,30 @@ describe('WorkerControlPlane', () => {
     ).rejects.toThrow(/shutting down/)
   }, 400)
 
+  it('defensively redacts credentials in run:exit start failure error text', async () => {
+    const worker = await connectWorker(ctx)
+    const pending = ctx.controlPlane.assign(SPEC, { onEvent: () => {}, onExit: () => {} })
+    await worker.next()
+    sendJson(worker.ws, {
+      type: 'run:exit',
+      runId: SPEC.runId,
+      sequence: 1,
+      status: 'failed',
+      exitCode: null,
+      error:
+        'clone https://x-access-token:ghs_secretToken123@github.com/org/repo.git failed: ' +
+        'Bearer top-secret-bearer api_key=top-secret-apikey sk-ant-secret999',
+    })
+    const err = await pending.catch((e: Error) => e)
+    expect(err).toBeInstanceOf(Error)
+    const message = (err as Error).message
+    expect(message).toContain('https://***@github.com/org/repo.git')
+    expect(message).not.toContain('ghs_secretToken123')
+    expect(message).not.toContain('top-secret-bearer')
+    expect(message).not.toContain('top-secret-apikey')
+    expect(message).not.toContain('sk-ant-secret999')
+  })
+
   it('cancelAssignTo rejects the waiter so a late hello does not receive run:assign', async () => {
     const pending = ctx.controlPlane.assignTo(
       'fargate-run-1',

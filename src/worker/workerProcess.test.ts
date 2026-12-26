@@ -10,8 +10,10 @@ import http from 'http'
 import type { AddressInfo, Socket } from 'net'
 import * as os from 'os'
 import * as path from 'path'
+import { WebSocketServer } from 'ws'
 import { WorkerControlPlane, type WorkerControlPlaneOptions } from '../server/workerControl'
 import type { RunSpec, WorkerHandle } from '../shared/worker'
+import type { WorkerToServerMessage } from '../shared/workerControl'
 
 const TOKEN = 'worker-process-test-token'
 const WORKER_ID = 'fargate-run'
@@ -40,6 +42,7 @@ const GIT_STUB = `#!/bin/sh
 if [ "$1" = clone ]; then
   touch "$GATES/cloning"
   while [ ! -f "$GATES/clone-ok" ]; do sleep 0.02; done
+  if [ -f "$GATES/clone-fails-with-secrets" ]; then echo "fatal: https://x-access-token:ghs_secretToken123@github.com/org/repo.git Bearer top-secret-bearer api_key=top-secret-apikey sk-ant-secret999" >&2; exit 128; fi
   if [ -f "$GATES/clone-fails" ]; then echo "fatal: Remote branch main not found in upstream origin" >&2; exit 128; fi
   exit 0
 fi
@@ -206,6 +209,61 @@ describe('conduit-worker process', () => {
     openGate('clone-ok')
     await vi.waitFor(() => expect(outcome.error?.message, output).toMatch(/failed to start run .*Remote branch main not found/), WAIT)
     expect(await workerExit).toBe(0)
+  }, 30_000)
+
+  it('redacts credentials in the run:exit error frame sent over the wire', async () => {
+    const wss = new WebSocketServer({ noServer: true })
+    server = http.createServer()
+    const receivedExit = new Promise<Extract<WorkerToServerMessage, { type: 'run:exit' }>>((resolve) => {
+      wss.on('connection', (ws) => {
+        ws.on('message', (data) => {
+          const msg = JSON.parse(data.toString()) as WorkerToServerMessage
+          if (msg.type === 'worker:hello') {
+            ws.send(JSON.stringify({ type: 'run:assign', spec: SPEC, assignId: '1' }))
+          } else if (msg.type === 'run:exit') {
+            if (msg.sequence !== undefined) {
+              ws.send(JSON.stringify({ type: 'run:ack', runId: msg.runId, sequence: msg.sequence }))
+            }
+            resolve(msg)
+          }
+        })
+      })
+    })
+    server.on('upgrade', (req, socket, head) => {
+      sockets.add(socket as Socket)
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    openGate('clone-fails-with-secrets')
+    openGate('clone-ok')
+    worker = spawn(process.execPath, ['--import', 'tsx', path.resolve('src/worker/index.ts')], {
+      env: {
+        PATH: `${path.join(dir, 'bin')}${path.delimiter}/usr/bin${path.delimiter}/bin`,
+        HOME: path.join(dir, 'home'),
+        TMPDIR: path.join(dir, 'tmp'),
+        GATES: gates,
+        CONDUIT_PROCESS_MODE: 'worker',
+        CONDUIT_SERVER_URL: `ws://127.0.0.1:${port}/ws/worker`,
+        CONDUIT_WORKER_TOKEN: TOKEN,
+        CONDUIT_WORKER_ID: WORKER_ID,
+        CONDUIT_WORKER_ONE_SHOT: 'true',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    worker.stdout!.on('data', (d: Buffer) => (output += d))
+    worker.stderr!.on('data', (d: Buffer) => (output += d))
+    workerExit = new Promise((resolve) => worker.on('exit', (code) => resolve(code)))
+
+    const exitFrame = await receivedExit
+    expect(exitFrame.error).toBeDefined()
+    expect(exitFrame.error).not.toContain('ghs_secretToken123')
+    expect(exitFrame.error).not.toContain('top-secret-bearer')
+    expect(exitFrame.error).not.toContain('top-secret-apikey')
+    expect(exitFrame.error).not.toContain('sk-ant-secret999')
+    expect(exitFrame.error).toContain('https://***@github.com/org/repo.git')
+    expect(await workerExit).toBe(0)
+    wss.close()
   }, 30_000)
 
   it('stops a run cancelled mid-clone at once and exits', async () => {
