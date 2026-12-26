@@ -40,12 +40,12 @@ export class TriggerService {
     }
   }
 
-  stop(): void {
+  stop(): Promise<void> {
     for (const [, task] of this.cronJobs) {
       task.stop()
     }
     this.cronJobs.clear()
-    void stopRunRetries()
+    return stopRunRetries()
   }
 
   registerTrigger(trigger: Trigger): void {

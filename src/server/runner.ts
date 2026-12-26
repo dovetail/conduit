@@ -264,22 +264,42 @@ export function setRunRetryStarterForTests(fn: RunStarter | null): void {
 }
 
 /** Deliver a finished run to its agent's publish targets and log each outcome. */
-async function publishRunOutcome(run: ExecutionRun, runner?: RunnerType): Promise<void> {
-  const tags = { component: 'runner', op: 'publishRunResult', runId: run.id, ...(runner ? { runner } : {}) }
-  try {
-    const outcomes = (await publishRunResult(run.agentId, run)) ?? []
-    for (const outcome of outcomes) {
-      if (outcome.ok) {
-        appendRunLog(run.id, `Published to ${outcome.targetName}`, run.logPath)
-        continue
-      }
-      appendRunLog(run.id, `⚠️  Publish to ${outcome.targetName} failed: ${outcome.error}`, run.logPath)
-      reporter.captureException(new Error(`Publish to ${outcome.targetName} failed: ${outcome.error}`), { tags })
-    }
-  } catch (err) {
-    console.error(`[server/runner] Publish failed for run ${run.id}:`, err)
-    reporter.captureException(err instanceof Error ? err : new Error(String(err)), { tags })
+const inFlightPublishes = new Set<Promise<void>>()
+
+/** Runs still in startup (prepare / worker attach) so shutdown can drain their failure notices. */
+const pendingStarts = new Set<Promise<void>>()
+
+/**
+ * Wait for unstarted runs (such as those failed by stopWorkerControlPlane) and
+ * any in-flight publish notices to finish reporting before flushing observability.
+ */
+export async function drainRunNotices(): Promise<void> {
+  while (pendingStarts.size > 0 || inFlightPublishes.size > 0) {
+    await Promise.allSettled([...pendingStarts, ...inFlightPublishes])
   }
+}
+
+function publishRunOutcome(run: ExecutionRun, runner?: RunnerType): Promise<void> {
+  const tags = { component: 'runner', op: 'publishRunResult', runId: run.id, ...(runner ? { runner } : {}) }
+  const promise = (async () => {
+    try {
+      const outcomes = (await publishRunResult(run.agentId, run)) ?? []
+      for (const outcome of outcomes) {
+        if (outcome.ok) {
+          appendRunLog(run.id, `Published to ${outcome.targetName}`, run.logPath)
+          continue
+        }
+        appendRunLog(run.id, `⚠️  Publish to ${outcome.targetName} failed: ${outcome.error}`, run.logPath)
+        reporter.captureException(new Error(`Publish to ${outcome.targetName} failed: ${outcome.error}`), { tags })
+      }
+    } catch (err) {
+      console.error(`[server/runner] Publish failed for run ${run.id}:`, err)
+      reporter.captureException(err instanceof Error ? err : new Error(String(err)), { tags })
+    }
+  })()
+  inFlightPublishes.add(promise)
+  void promise.finally(() => inFlightPublishes.delete(promise))
+  return promise
 }
 
 /**
@@ -1015,6 +1035,15 @@ async function startClaimedRun(
   })
 
   const runId = run.id
+  let finishPendingStart!: () => void
+  const startSettled = new Promise<void>((resolve) => {
+    finishPendingStart = resolve
+  })
+  pendingStarts.add(startSettled)
+  const settlePendingStart = (): void => {
+    pendingStarts.delete(startSettled)
+    finishPendingStart()
+  }
   // Marked as starting in the same tick the record becomes visible to this
   // process, so the run never looks abandoned to a competing start.
   startingRuns.set(runId, { agentId, startedAt: run.startedAt, broadcast })
@@ -1059,10 +1088,14 @@ async function startClaimedRun(
   } catch (err) {
     startingRuns.delete(runId)
     stopRequestedWhileStarting.delete(runId)
-    await orch.failStart(`Failed to prepare run: ${err instanceof Error ? err.message : String(err)}`, {
-      retryable: false,
-    })
-    reporter.captureException(err, { tags: { component: 'runner', op: 'prepareRun', runId } })
+    try {
+      await orch.failStart(`Failed to prepare run: ${err instanceof Error ? err.message : String(err)}`, {
+        retryable: false,
+      })
+      reporter.captureException(err, { tags: { component: 'runner', op: 'prepareRun', runId } })
+    } finally {
+      settlePendingStart()
+    }
     if (options.awaitWorker === false) return (await getRun(runId)) ?? run
     throw err
   }
@@ -1159,14 +1192,16 @@ async function startClaimedRun(
   }
 
   if (options.awaitWorker === false) {
-    void attachWorker().catch((err: unknown) => {
-      reporter.captureException(err instanceof Error ? err : new Error(String(err)), {
-        tags: { component: 'runner', op: 'attachWorker', runId },
+    void attachWorker()
+      .catch((err: unknown) => {
+        reporter.captureException(err instanceof Error ? err : new Error(String(err)), {
+          tags: { component: 'runner', op: 'attachWorker', runId },
+        })
       })
-    })
+      .finally(settlePendingStart)
     return run
   }
-  return attachWorker()
+  return attachWorker().finally(settlePendingStart)
 }
 
 /**

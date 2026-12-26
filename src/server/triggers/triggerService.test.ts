@@ -30,9 +30,10 @@ vi.mock('../../main/db/queries/agents', () => ({
 }))
 
 const startRunServer = vi.fn()
+const stopRunRetries = vi.fn(async () => {})
 vi.mock('../runner', () => ({
   startRunServer: (...args: unknown[]) => startRunServer(...args),
-  stopRunRetries: async () => {},
+  stopRunRetries: () => stopRunRetries(),
 }))
 const captureException = vi.fn()
 const captureMessage = vi.fn()
@@ -165,5 +166,22 @@ describe('TriggerService.executeTrigger', () => {
     updateTrigger.mockRejectedValueOnce(new Error('database is unavailable'))
     expect(await fire()).toMatchObject({ status: 'started' })
     expect(captureException).toHaveBeenCalledOnce()
+  })
+})
+
+describe('TriggerService.stop', () => {
+  it('returns the stopRunRetries promise so shutdown can await retry notices', async () => {
+    let finishRetries!: () => void
+    stopRunRetries.mockReturnValueOnce(new Promise<void>((resolve) => { finishRetries = resolve }))
+
+    const service = new TriggerService(() => {})
+    let settled = false
+    const stopP = Promise.resolve(service.stop()).then(() => { settled = true })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(settled).toBe(false)
+
+    finishRetries()
+    await stopP
+    expect(settled).toBe(true)
   })
 })

@@ -639,4 +639,36 @@ describe('server shutdown', () => {
     await runner.startRunServer('agent-shutdown-2', broadcast, CRON).catch(() => {})
     expect(mocks.publishRunResult).toHaveBeenCalledTimes(2)
   })
+
+  it('drainRunNotices waits for unstarted runs failed on shutdown to finish publishing and reporting', async () => {
+    vi.resetModules()
+    const runner = await import('./runner')
+    let rejectStart!: (err: Error) => void
+    mocks.startRun.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectStart = reject })
+    )
+    let releasePublish!: () => void
+    mocks.publishRunResult.mockImplementationOnce(
+      () => new Promise<[]>((resolve) => { releasePublish = () => resolve([]) })
+    )
+
+    await runner.startRunServer('agent-drain', broadcast, CRON, undefined, { awaitWorker: false })
+    await vi.waitFor(() => expect(rejectStart).toBeDefined())
+
+    const retryNotices = runner.stopRunRetries()
+    rejectStart(new Error('Worker control plane stopped'))
+    await vi.waitFor(() => expect(releasePublish).toBeDefined())
+
+    let drained = false
+    const drainP = Promise.all([retryNotices, runner.drainRunNotices()]).then(() => {
+      drained = true
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(drained).toBe(false)
+
+    releasePublish()
+    await drainP
+    expect(drained).toBe(true)
+    expect(mocks.captureException).toHaveBeenCalled()
+  })
 })
