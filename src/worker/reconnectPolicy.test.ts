@@ -243,16 +243,20 @@ describe('rejected run ledger', () => {
     expect(ledger.isRejected('run-late')).toBe(true)
 
     const cancelled: string[] = []
+    const stopWatch = vi.fn()
+    const memoryWatches = new Map([['run-late', stopWatch]])
     const handles = new Map<string, { cancel(): Promise<void> }>()
     const handle = {
       cancel: async (): Promise<void> => {
         cancelled.push('run-late')
       },
     }
-    const kept = await installUnlessRejected(ledger, 'run-late', handle, handles)
+    const kept = await installUnlessRejected(ledger, 'run-late', handle, handles, memoryWatches)
 
     expect(kept).toBe(false)
     expect(cancelled).toEqual(['run-late'])
+    expect(stopWatch).toHaveBeenCalledTimes(1)
+    expect(memoryWatches.has('run-late')).toBe(false)
     expect(handles.has('run-late')).toBe(false)
     expect(ledger.isRejected('run-late')).toBe(false)
   })
@@ -363,11 +367,16 @@ describe('local exit and ACK-gated shutdown', () => {
       ['finished-but-unacked-run', finished],
     ])
 
+    const stopActiveWatch = vi.fn()
+    const memoryWatches = new Map([['active-run', stopActiveWatch]])
     const result = await expireDeliveryRecovery({
       handles,
       pendingRunIds: pendingRunIds(handles.keys(), queues),
+      memoryWatches,
     })
     expect(cancelled).toEqual(['active-run'])
+    expect(stopActiveWatch).toHaveBeenCalledTimes(1)
+    expect(memoryWatches.size).toBe(0)
     expect(result.exitCode).toBe(1)
     expect(result.pendingRunIds).toEqual(['active-run', 'finished-but-unacked-run'])
     expect(shutdownExitCode({ deliveryExpired: true })).toBe(1)
@@ -509,9 +518,11 @@ describe('pooled-worker outage adoption', () => {
 })
 
 describe('run:reject terminal handling', () => {
-  it('removes a rejected run, cancels its handle, and allows one-shot exit once no pending delivery remains', async () => {
+  it('removes a rejected run, stops its memory watch, cancels its handle, and allows one-shot exit once no pending delivery remains', async () => {
     const oneShot = { CONDUIT_WORKER_ONE_SHOT: 'true' }
     const cancelled: string[] = []
+    const stopWatch = vi.fn()
+    const memoryWatches = new Map([['run-1', stopWatch]])
     const handles = new Map([
       [
         'run-1',
@@ -531,13 +542,35 @@ describe('run:reject terminal handling', () => {
       runId: 'run-1',
       handles,
       deliveryQueues: queues,
+      memoryWatches,
     })
     expect(cancelled).toEqual(['run-1'])
+    expect(stopWatch).toHaveBeenCalledTimes(1)
+    expect(memoryWatches.has('run-1')).toBe(false)
     expect(result.removed).toBe(true)
     expect(queues.has('run-1')).toBe(false)
     expect(handles.has('run-1')).toBe(false)
     expect(hasPendingDelivery(queues)).toBe(false)
     expect(planAfterRunExit(oneShot, { hasPendingDelivery: hasPendingDelivery(queues) })).toBe('exit')
+  })
+
+  it('stops the memory watch even when run:reject arrives while the run is still preparing', async () => {
+    const stopWatch = vi.fn()
+    const memoryWatches = new Map([['run-prep', stopWatch]])
+    const handles = new Map<string, { cancel(): Promise<void> }>()
+    const delivery = createReliableDeliveryQueue()
+    const queues = new Map([['run-prep', delivery]])
+
+    const result = await rejectAssignedRun({
+      runId: 'run-prep',
+      handles,
+      deliveryQueues: queues,
+      memoryWatches,
+    })
+    expect(result.cancelled).toBe(false)
+    expect(result.removed).toBe(true)
+    expect(stopWatch).toHaveBeenCalledTimes(1)
+    expect(memoryWatches.has('run-prep')).toBe(false)
   })
 })
 

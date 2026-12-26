@@ -373,6 +373,9 @@ interface SlackBlock {
   text?: { type: string; text: string }
 }
 
+/** Timeout for each outbound HTTP or SMTP publish request. */
+export const PUBLISH_TIMEOUT_MS = 10_000
+
 /** Post one Slack message and return its timestamp, or undefined when the target is a webhook. */
 async function postSlackMessage(
   config: SlackPublishConfig,
@@ -403,6 +406,7 @@ async function postSlackMessage(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(PUBLISH_TIMEOUT_MS),
     })
     if (!res.ok) {
       const text = await res.text()
@@ -419,6 +423,7 @@ async function postSlackMessage(
         Authorization: `Bearer ${config.botToken}`,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(PUBLISH_TIMEOUT_MS),
     })
     const data = await res.json() as { ok: boolean; error?: string; ts?: string }
     if (!data.ok) throw new Error(`Slack API error: ${data.error}`)
@@ -460,15 +465,22 @@ async function sendEmail(config: EmailPublishConfig, message: string): Promise<v
       user: config.smtpUser,
       pass: config.smtpPass,
     },
+    connectionTimeout: PUBLISH_TIMEOUT_MS,
+    greetingTimeout: PUBLISH_TIMEOUT_MS,
+    socketTimeout: PUBLISH_TIMEOUT_MS,
   })
 
-  await transport.sendMail({
-    from: config.from,
-    to: config.to,
-    subject: config.subject,
-    text: message,
-    html: markdownToHtml(message),
-  })
+  try {
+    await transport.sendMail({
+      from: config.from,
+      to: config.to,
+      subject: config.subject,
+      text: message,
+      html: markdownToHtml(message),
+    })
+  } finally {
+    transport.close()
+  }
 }
 
 /** Simple markdown → HTML for email bodies. */
@@ -523,7 +535,7 @@ async function postToWebhook(config: WebhookPublishConfig, message: string, agen
     method: config.method ?? 'POST',
     headers,
     body: bodyStr,
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(PUBLISH_TIMEOUT_MS),
   })
 
   if (!res.ok) {

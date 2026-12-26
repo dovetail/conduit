@@ -8,7 +8,7 @@ import { installCursorMcpConfig } from './cursorMcpConfig'
 import { installRepoCredentials } from './repoCredentials'
 import { materializeSshKey, type MaterializedSshKey } from '../sshKey'
 import { startMcpAuthRelay, type McpAuthRelay } from './mcpAuthRelay'
-import { createConfiguredWorktree, removeWorktree, runGit, buildAuthUrl, configureWorktreeGit, DEFAULT_GIT_TIMEOUT_MS } from '../gitOps'
+import { cloneRunWorkspace, configureWorktreeGit, createConfiguredWorktree, removeWorktree } from '../gitOps'
 import { buildClaudeArgs, parseClaudeEvents } from '../../main/execution/adapters/claude'
 import { buildAmpArgs, parseAmpEvents } from '../../main/execution/adapters/amp'
 import { buildCursorArgs, cursorSessionId, parseCursorEvents } from '../../main/execution/adapters/cursor'
@@ -18,6 +18,7 @@ import {
   resolveCursorResumeMaxAttempts,
   shouldResumeCursor,
 } from './cursorResume'
+import { preferAsOomVictim } from './oomPreference'
 import { assertVolumeHasSpace } from '../diskPressure'
 import { cliKillDiagnostic } from '../runFailure'
 import { memoryCapEnvEntry } from '../runnerMemory'
@@ -26,11 +27,18 @@ import { WORKSPACES_BASE } from '../../main/utils/paths'
 /** Stderr kept to judge why the CLI died (only its last line is inspected). */
 const STDERR_TAIL_BYTES = 4096
 
+/** Bound per config write after a clone, so prep stays close to the clone's own budget. */
+const CLONE_CONFIG_TIMEOUT_MS = 20_000
+/** How long output may keep arriving after the CLI itself has exited. */
+const STDIO_DRAIN_MS = 10_000
+
 export interface LocalWorkerOptions {
   /** cursor-agent session resumes per run (default from CONDUIT_CURSOR_RESUME_MAX_ATTEMPTS). `0` disables. */
   resumeMaxAttempts?: number
   /** Backoff before resume n, 1-based (tests inject short delays). */
   resumeDelayMs?: (attempt: number) => number
+  /** Wait for leftover output after the CLI exits (tests inject a short one). */
+  stdioDrainMs?: number
 }
 
 /**
@@ -47,10 +55,12 @@ export class LocalWorkerFactory implements WorkerFactory {
   private active = new Map<string, () => void>()
   private readonly resumeMaxAttempts: number
   private readonly resumeDelayMs: (attempt: number) => number
+  private readonly stdioDrainMs: number
 
   constructor(opts: LocalWorkerOptions = {}) {
     this.resumeMaxAttempts = opts.resumeMaxAttempts ?? resolveCursorResumeMaxAttempts()
     this.resumeDelayMs = opts.resumeDelayMs ?? cursorResumeDelayMs
+    this.stdioDrainMs = opts.stdioDrainMs ?? STDIO_DRAIN_MS
   }
 
   async startRun(spec: RunSpec, sink: WorkerEventSink): Promise<WorkerHandle> {
@@ -113,17 +123,18 @@ export class LocalWorkerFactory implements WorkerFactory {
         // materialize the checkout. The clone dir is disposable → ephemeral.
         workspacePath = createWorkspace(spec.runId)
         ephemeral = true
-        const url = ws.repo.token ? buildAuthUrl(ws.repo.url, ws.repo.token, ws.repo.tokenUsername) : ws.repo.url
-        await runGit(
-          ['clone', '--depth', '1', '--branch', ws.repo.defaultBranch, url, workspacePath],
-          { timeoutMs: DEFAULT_GIT_TIMEOUT_MS, env: sshKey?.env }
-        )
+        await cloneRunWorkspace(ws.repo.url, workspacePath, ws.repo.defaultBranch, {
+          token: ws.repo.token,
+          tokenUsername: ws.repo.tokenUsername,
+          env: sshKey?.env,
+        })
         await configureWorktreeGit(workspacePath, {
           url: ws.repo.url,
           token: ws.repo.token,
           tokenUsername: ws.repo.tokenUsername,
           authorName: ws.repo.authorName,
           authorEmail: ws.repo.authorEmail,
+          timeoutMs: CLONE_CONFIG_TIMEOUT_MS,
         })
       }
     } catch (err) {
@@ -268,10 +279,15 @@ export class LocalWorkerFactory implements WorkerFactory {
         env,
         stdio: ['pipe', 'pipe', 'pipe'],
       })
+      preferAsOomVictim(proc.pid)
 
       // Write prompt to stdin — avoids --mcp-config <configs...> greedily
       // consuming the prompt as an additional config path argument.
       if (proc.stdin) {
+        // A CLI that quits before reading its prompt (rejected key, bad flag)
+        // breaks this pipe. Its exit code and stderr tell the story; unhandled,
+        // the pipe error would take the whole worker down instead.
+        proc.stdin.on('error', () => {})
         proc.stdin.write(prompt)
         proc.stdin.end()
       }
@@ -300,6 +316,18 @@ export class LocalWorkerFactory implements WorkerFactory {
           sink.onEvent({ kind: 'raw', stream: 'stderr', text })
         })
       }
+
+      // 'close' waits for every holder of the output pipes, including anything
+      // the CLI left running in the background, so on its own it can keep a
+      // finished run open for as long as that process lives.
+      proc.on('exit', () => {
+        const drain = setTimeout(() => {
+          console.warn(`[workers/local] Run ${spec.runId}: a leftover process holds the CLI's output open — closing it`)
+          proc.stdout?.destroy()
+          proc.stderr?.destroy()
+        }, this.stdioDrainMs)
+        proc.once('close', () => clearTimeout(drain))
+      })
 
       proc.on('close', (code, signal) => {
         if (

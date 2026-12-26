@@ -2,9 +2,9 @@ import type { RunRetryInfo, TriggerContext } from '../shared/types'
 import { classifyRunFailure } from './runFailure'
 
 /**
- * Automatic retry for triggered runs that die early on a transient upstream
- * error — the model provider throttled or dropped the connection before the
- * agent did anything. Without it a scheduled bot is simply skipped for the day
+ * Automatic retry for triggered runs that die early on a transient error: the
+ * model provider throttled or dropped the connection before the agent did
+ * anything, or the run's worker never started. Without it a scheduled bot is simply skipped for the day
  * (a single `[resource_exhausted]` from the Cursor API cost the DB Performance
  * bot its whole 01:00 run).
  *
@@ -14,7 +14,9 @@ import { classifyRunFailure } from './runFailure'
  * - only a run that failed within `maxRunMs` — a run that got further may
  *   already have pushed branches or opened PRs, and a retry would redo that,
  * - only failures classified `provider_unavailable`, never agent bugs, bad
- *   credentials, or kills.
+ *   credentials, or kills,
+ * - a failed start only when `isRetryableStartFailure` allows it. The time limit
+ *   does not apply there: the wait was for a worker, not for an agent working.
  */
 
 /** Retries after the first attempt. `0` turns auto-retry off. */
@@ -51,6 +53,8 @@ export function planTransientRetry(opts: {
   exitCode: number | null | undefined
   durationMs: number
   triggerContext: TriggerContext | undefined
+  /** Set when the run failed before its CLI started. */
+  startFailure?: { retryable: boolean }
   maxAttempts?: number
   maxRunMs?: number
 }): RunRetryPlan | null {
@@ -59,8 +63,12 @@ export function planTransientRetry(opts: {
   const maxAttempts = opts.maxAttempts ?? resolveRunRetryMaxAttempts()
   const used = triggerContext.retry?.attempt ?? 0
   if (used >= maxAttempts) return null
-  if (durationMs > (opts.maxRunMs ?? DEFAULT_RUN_RETRY_MAX_RUN_MS)) return null
-  if (classifyRunFailure(lastLine, exitCode) !== 'provider_unavailable') return null
+  if (opts.startFailure) {
+    if (!opts.startFailure.retryable) return null
+  } else {
+    if (durationMs > (opts.maxRunMs ?? DEFAULT_RUN_RETRY_MAX_RUN_MS)) return null
+    if (classifyRunFailure(lastLine, exitCode) !== 'provider_unavailable') return null
+  }
 
   const attempt = used + 1
   return {
