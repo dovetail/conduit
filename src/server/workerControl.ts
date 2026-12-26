@@ -196,6 +196,10 @@ interface Assignment {
   reconnectTimer?: NodeJS.Timeout
   /** Why the run lost its socket, when it was not an ordinary close. */
   detachCause?: string
+  /** The worker's terminal result, held until it is saved. */
+  receivedExit?: { status: WorkerExitStatus; exitCode?: number | null; sequence: number }
+  /** The worker cannot resend: a result that failed to save is retried from memory. */
+  workerGone?: boolean
   /** True while sequenced onExit is awaiting durable finalization. */
   exitInFlight?: boolean
   /** Armed re-drive of a terminal frame whose finalization failed. */
@@ -375,6 +379,31 @@ export class WorkerControlPlane {
     for (const a of [...this.runs.values()]) {
       if (a.workerId !== workerId || a.started) continue
       this.giveUpUnstarted(a, err)
+    }
+  }
+
+  /**
+   * The infrastructure confirmed this worker's compute is gone, so nothing it
+   * was doing can finish and waiting for it to connect or reconnect is
+   * pointless. Fails each unsettled run once, with `reason` in the error. A
+   * result the worker already delivered stands: the run did end that way.
+   */
+  workerTerminated(workerId: string, reason: string): void {
+    const what = `terminated: ${reason}`
+    const err = new Error(`Worker ${workerId} ${what}`)
+    this.waiters.get(workerId)?.reject(err)
+    this.abortDispatches(err, workerId)
+    for (const a of [...this.runs.values()]) {
+      if (a.workerId !== workerId) continue
+      if (!a.receivedExit) {
+        this.failDetachedAssignment(a, what)
+        continue
+      }
+      a.workerGone = true
+      if (a.exitInFlight) continue
+      this.clearReconnectTimer(a)
+      this.clearExitRedrive(a)
+      this.scheduleExitRedrive(a)
     }
   }
 
@@ -913,9 +942,20 @@ export class WorkerControlPlane {
       this.sendAck(ws, msg.runId, msg.sequence)
       return
     }
+    a.receivedExit = { status: msg.status, exitCode: msg.exitCode, sequence: msg.sequence }
+    await this.finalizeReceivedExit(a, a.receivedExit, ws)
+  }
+
+  /** Save a terminal result and acknowledge it, or arrange for another attempt. */
+  private async finalizeReceivedExit(
+    a: Assignment,
+    exit: NonNullable<Assignment['receivedExit']>,
+    ws: WebSocket | null
+  ): Promise<void> {
+    const runId = a.spec.runId
     a.exitInFlight = true
     try {
-      await Promise.resolve(a.sink.onExit(msg.status, msg.exitCode))
+      await Promise.resolve(a.sink.onExit(exit.status, exit.exitCode))
     } catch (err) {
       // Terminal state was not persisted. Do not record a final ACK and do not
       // acknowledge, so the worker keeps the frame spooled — but the worker has
@@ -923,14 +963,14 @@ export class WorkerControlPlane {
       // socket is fine), so the server must ask for it again.
       a.exitInFlight = false
       reporter.captureException(err instanceof Error ? err : new Error(String(err)), {
-        tags: { component: 'worker-control', op: 'runExit', workerId: a.workerId, runId: msg.runId },
+        tags: { component: 'worker-control', op: 'runExit', workerId: a.workerId, runId },
       })
       console.error(
-        `[worker-control] Terminal finalization failed for run ${msg.runId} — ` +
+        `[worker-control] Terminal finalization failed for run ${runId} — ` +
           `leaving the frame unacknowledged for replay:`,
         err
       )
-      if (this.isLiveSocket(a.ws)) {
+      if (a.workerGone || this.isLiveSocket(a.ws)) {
         this.scheduleExitRedrive(a)
       } else {
         // A socket that died mid-finalize skipped arming the detach timer, and
@@ -940,14 +980,14 @@ export class WorkerControlPlane {
       return
     }
     a.exitInFlight = false
-    a.durableSequence = msg.sequence
-    this.finalAcks.set(msg.runId, { workerId: a.workerId, sequence: msg.sequence })
-    const ackWs = this.liveAckSocket(msg.runId) ?? ws
+    a.durableSequence = exit.sequence
+    this.finalAcks.set(runId, { workerId: a.workerId, sequence: exit.sequence })
+    const ackWs = this.liveAckSocket(runId) ?? ws
     clearTimeout(a.timeout)
     this.clearReconnectTimer(a)
     this.clearExitRedrive(a)
-    this.runs.delete(msg.runId)
-    this.sendAck(ackWs, msg.runId, msg.sequence)
+    this.runs.delete(runId)
+    this.sendAck(ackWs, runId, exit.sequence)
   }
 
   private isLiveSocket(ws: WebSocket | null | undefined): ws is WebSocket {
@@ -984,7 +1024,7 @@ export class WorkerControlPlane {
   private redriveTerminalFrame(a: Assignment): void {
     const runId = a.spec.runId
     if (this.runs.get(runId) !== a) return
-    if (!this.isLiveSocket(a.ws)) {
+    if (!a.workerGone && !this.isLiveSocket(a.ws)) {
       // Disconnected in the meantime: reconnect resume owns recovery now, under
       // the detach deadline, so a stale retry must not shadow it.
       this.clearExitRedrive(a)
@@ -1010,7 +1050,14 @@ export class WorkerControlPlane {
       this.abandonTerminalDelivery(a)
       return
     }
-    this.sendOn(a.ws, { type: 'run:resume', runId, sequence: a.durableSequence })
+    if (a.workerGone && a.receivedExit) {
+      const exit = a.receivedExit
+      void this.enqueueRunWork(runId, async () => {
+        if (this.runs.get(runId) === a) await this.finalizeReceivedExit(a, exit, null)
+      })
+    } else {
+      this.sendOn(a.ws, { type: 'run:resume', runId, sequence: a.durableSequence })
+    }
     // Arm the next attempt now: the worker may resend and fail again, or never
     // answer at all, and both cases must stay bounded.
     this.scheduleExitRedrive(a)
@@ -1173,6 +1220,7 @@ export class WorkerControlPlane {
     // This resume supersedes any terminal re-drive armed for the old socket.
     this.clearExitRedrive(assignment)
     assignment.detachCause = undefined
+    assignment.workerGone = false
     assignment.ws = ws
     this.sendOn(ws, {
       type: 'run:resume',
@@ -1252,7 +1300,7 @@ export class WorkerControlPlane {
     for (const a of [...this.runs.values()]) {
       if (a.workerId !== workerId) continue
       if (a.ws && a.ws !== ws) continue
-      if (a.exitInFlight) {
+      if (a.exitInFlight || a.workerGone) {
         a.ws = null
         continue
       }

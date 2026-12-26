@@ -2216,6 +2216,194 @@ describe('WorkerControlPlane workspace preparation', () => {
   })
 })
 
+describe('WorkerControlPlane.workerTerminated', () => {
+  let ctx: TestCtx
+  afterEach(async () => {
+    await ctx?.close()
+    delete process.env.CONDUIT_WORKER_TOKEN
+  })
+
+  type Worker = Awaited<ReturnType<typeof connectWorker>>
+  const REASON = 'OutOfMemoryError: Container killed due to memory usage'
+
+  /** Dispatch SPEC to w1 and record everything the caller and sink observe. */
+  function dispatch(onExit: (status: string) => void | Promise<void> = () => {}) {
+    const seen = { events: [] as string[], exits: [] as string[], errors: [] as string[], started: false }
+    void ctx.controlPlane
+      .assignTo('w1', SPEC, {
+        onEvent: (ev) => events(ev.text),
+        onExit: (status) => {
+          seen.exits.push(status)
+          return onExit(status)
+        },
+      })
+      .then(
+        () => (seen.started = true),
+        (err: Error) => seen.errors.push(err.message)
+      )
+    const events = (text?: string): void => void seen.events.push(text ?? '')
+    return seen
+  }
+
+  async function startRun(onExit?: (status: string) => void | Promise<void>) {
+    const worker = await connectWorker(ctx)
+    const seen = dispatch(onExit)
+    await worker.next()
+    sendJson(worker.ws, { type: 'run:started', runId: SPEC.runId, sequence: 1 })
+    expect(await worker.next(500)).toMatchObject({ type: 'run:ack', sequence: 1 })
+    return { worker, seen }
+  }
+
+  function sendExit(worker: Worker): void {
+    sendJson(worker.ws, { type: 'run:exit', runId: SPEC.runId, sequence: 2, status: 'completed', exitCode: 0 })
+  }
+
+  const settle = (ms = 100): Promise<void> => new Promise((r) => setTimeout(r, ms))
+
+  it('does nothing when the worker has no outstanding run', async () => {
+    ctx = await startServer()
+    ctx.controlPlane.workerTerminated('nobody', REASON)
+    const { worker, seen } = await startRun()
+    sendExit(worker)
+    await vi.waitFor(() => expect(ctx.controlPlane.activeAssignmentCount).toBe(0))
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    await settle(50)
+    expect(seen).toMatchObject({ exits: ['completed'], events: [], errors: [] })
+  })
+
+  it('rejects a dispatch still waiting for the worker to connect', async () => {
+    ctx = await startServer()
+    const seen = dispatch()
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    await vi.waitFor(() => expect(seen.errors).toEqual([`Worker w1 terminated: ${REASON}`]))
+    const late = await connectWorker(ctx)
+    expect(await nextOrTimeout(late.next, 80)).toBe('timeout')
+  })
+
+  it('rejects a dispatch still opening its delivery log', async () => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => (release = resolve))
+    ctx = await startServer({
+      openDeliveryLog: async (logPath, opts) => {
+        await held
+        return openDeliveryLog(logPath, opts)
+      },
+    })
+    const worker = await connectWorker(ctx)
+    const seen = dispatch()
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    await vi.waitFor(() => expect(seen.errors).toEqual([`Worker w1 terminated: ${REASON}`]))
+    release()
+    expect(await nextOrTimeout(worker.next, 80)).toBe('timeout')
+    expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
+  })
+
+  it.each(['connected', 'detached'])('rejects a preparing run once (%s)', async (state) => {
+    ctx = await startServer({ reconnectTimeoutMs: 150 })
+    const worker = await connectWorker(ctx)
+    const seen = dispatch()
+    await worker.next()
+    sendJson(worker.ws, {
+      type: 'worker:heartbeat',
+      workerId: 'w1',
+      activeRunIds: [],
+      preparingRunIds: [SPEC.runId],
+    })
+    await settle(30)
+    if (state === 'detached') {
+      worker.ws.terminate()
+      await waitDisconnected(ctx)
+    }
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    await vi.waitFor(() => expect(seen.errors).toEqual([`Worker w1 terminated: ${REASON}`]))
+    await settle(250)
+    expect(seen).toEqual({ events: [], exits: [], errors: [`Worker w1 terminated: ${REASON}`], started: false })
+  })
+
+  it.each(['connected', 'detached'])('fails a started run once, giving the reason (%s)', async (state) => {
+    ctx = await startServer({ reconnectTimeoutMs: 150 })
+    const { worker, seen } = await startRun()
+    if (state === 'detached') {
+      worker.ws.terminate()
+      await waitDisconnected(ctx)
+    }
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    await vi.waitFor(() => expect(seen.exits).toEqual(['failed']))
+    await settle(250)
+    expect(seen.exits).toEqual(['failed'])
+    expect(seen.events).toEqual([`[Conduit: worker w1 terminated: ${REASON} — failing this run.]`])
+  })
+
+  it('leaves other workers alone', async () => {
+    ctx = await startServer()
+    const { seen } = await startRun()
+    ctx.controlPlane.workerTerminated('w2', REASON)
+    await settle(50)
+    expect(seen.exits).toEqual([])
+    expect(ctx.controlPlane.activeAssignmentCount).toBe(1)
+  })
+
+  it('does not override an exit that is being finalized', async () => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => (release = resolve))
+    ctx = await startServer()
+    const { worker, seen } = await startRun(() => held)
+    sendExit(worker)
+    await vi.waitFor(() => expect(seen.exits).toEqual(['completed']))
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    release()
+    await vi.waitFor(() => expect(ctx.controlPlane.activeAssignmentCount).toBe(0))
+    expect(seen).toMatchObject({ exits: ['completed'], events: [] })
+  })
+
+  it.each(['during', 'after', 'after, socket still open'])(
+    'retries a received exit itself when saving it failed (terminated %s the failed save)',
+    async (when) => {
+      let failSave!: () => void
+      const firstSave = new Promise<void>((_, reject) => (failSave = () => reject(new Error('db down'))))
+      let saves = 0
+      ctx = await startServer({ exitRetryInitialDelayMs: 40, reconnectTimeoutMs: 2_000 })
+      const { worker, seen } = await startRun(() => (++saves === 1 ? firstSave : undefined))
+      sendExit(worker)
+      await vi.waitFor(() => expect(saves).toBe(1))
+      if (when === 'during') {
+        worker.ws.terminate()
+        await waitDisconnected(ctx)
+        ctx.controlPlane.workerTerminated('w1', REASON)
+        failSave()
+      } else {
+        failSave()
+        await settle(10)
+        if (when === 'after') {
+          worker.ws.terminate()
+          await waitDisconnected(ctx)
+        }
+        ctx.controlPlane.workerTerminated('w1', REASON)
+        worker.ws.terminate()
+      }
+      await vi.waitFor(() => expect(ctx.controlPlane.activeAssignmentCount).toBe(0))
+      expect(seen).toMatchObject({ exits: ['completed', 'completed'], events: [] })
+    }
+  )
+
+  it('gives up on a received exit that can never be saved', async () => {
+    ctx = await startServer({ exitRetryInitialDelayMs: 20, reconnectTimeoutMs: 150 })
+    const { worker, seen } = await startRun((status) => {
+      if (status === 'completed') throw new Error('db down')
+    })
+    sendExit(worker)
+    await vi.waitFor(() => expect(seen.exits.length).toBeGreaterThan(0))
+    worker.ws.terminate()
+    await waitDisconnected(ctx)
+    ctx.controlPlane.workerTerminated('w1', REASON)
+    await vi.waitFor(() => expect(seen.exits.at(-1)).toBe('failed'))
+    expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
+    expect(seen.events).toHaveLength(1)
+  })
+})
+
 describe('WorkerControlPlane dispatch while the worker connection changes', () => {
   let ctx: TestCtx
   let release!: () => void
