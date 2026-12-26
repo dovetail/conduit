@@ -192,6 +192,8 @@ interface Assignment {
   durableSequence: number
   log: DeliveryLogWriter
   reconnectTimer?: NodeJS.Timeout
+  /** Why the run lost its socket, when it was not an ordinary close. */
+  detachCause?: string
   /** True while sequenced onExit is awaiting durable finalization. */
   exitInFlight?: boolean
   /** Armed re-drive of a terminal frame whose finalization failed. */
@@ -528,6 +530,10 @@ export class WorkerControlPlane {
     }
 
     ws.on('message', (data) => {
+      // Renewed on receipt: frames queue behind slow log and database writes, and
+      // that backlog is this server's delay, not the worker's silence.
+      const sender = workerId ? this.workers.get(workerId) : undefined
+      if (sender?.ws === ws) sender.lastHeartbeat = Date.now()
       chain = chain
         .then(() => this.handleSocketMessage(ws, data, {
           get workerId() {
@@ -586,10 +592,6 @@ export class WorkerControlPlane {
       ctx.rejectSocket(1008, 'hello required')
       return
     }
-    if (ctx.workerId) {
-      const w = this.workers.get(ctx.workerId)
-      if (w && w.ws === ws) w.lastHeartbeat = Date.now()
-    }
 
     switch (msg.type) {
       case 'worker:hello': {
@@ -603,7 +605,6 @@ export class WorkerControlPlane {
           const current = this.workers.get(ctx.workerId)
           if (current && current.ws === ws) {
             current.capabilities = msg.capabilities
-            current.lastHeartbeat = Date.now()
             current.reportedRunIds = new Set(msg.activeRunIds)
             this.notePreparing(ws, msg.preparingRunIds ?? [])
           }
@@ -674,7 +675,6 @@ export class WorkerControlPlane {
       case 'worker:heartbeat': {
         const w = ctx.workerId ? this.workers.get(ctx.workerId) : undefined
         if (w && w.ws === ws) {
-          w.lastHeartbeat = Date.now()
           w.reportedRunIds = new Set(msg.activeRunIds)
           this.notePreparing(ws, msg.preparingRunIds ?? [])
         }
@@ -1093,6 +1093,7 @@ export class WorkerControlPlane {
     this.clearReconnectTimer(assignment)
     // This resume supersedes any terminal re-drive armed for the old socket.
     this.clearExitRedrive(assignment)
+    assignment.detachCause = undefined
     assignment.ws = ws
     this.sendOn(ws, {
       type: 'run:resume',
@@ -1161,7 +1162,11 @@ export class WorkerControlPlane {
     return true
   }
 
-  private detachOrFailRuns(workerId: string, ws: WebSocket): void {
+  /**
+   * The socket is gone but its worker may not be: hold its runs for one
+   * reconnect window. `cause` is set when the loss was not an ordinary close.
+   */
+  private detachOrFailRuns(workerId: string, ws: WebSocket, cause?: string): void {
     for (const a of [...this.runs.values()]) {
       if (a.workerId !== workerId) continue
       if (a.ws && a.ws !== ws) continue
@@ -1171,7 +1176,7 @@ export class WorkerControlPlane {
       }
       if (!a.started && !a.preparing) {
         // Nothing says the worker ever received this run, so there is nothing to wait for.
-        a.fail(new Error(`Worker ${workerId} disconnected`))
+        a.fail(new Error(`Worker ${workerId} ${cause ?? 'disconnected'}`))
         continue
       }
       if (!a.ws && a.reconnectTimer) continue
@@ -1180,6 +1185,7 @@ export class WorkerControlPlane {
       // the reconnect resume replaces it under the detach deadline.
       this.clearExitRedrive(a)
       a.ws = null
+      a.detachCause = cause
       this.armReconnectTimer(a)
     }
   }
@@ -1194,7 +1200,8 @@ export class WorkerControlPlane {
 
   private armReconnectTimer(a: Assignment): void {
     a.reconnectTimer = setTimeout(() => {
-      this.failDetachedAssignment(a, `did not reconnect within ${this.reconnectTimeoutMs}ms`)
+      const lapsed = `did not reconnect within ${this.reconnectTimeoutMs}ms`
+      this.failDetachedAssignment(a, a.detachCause ? `${a.detachCause} and ${lapsed}` : lapsed)
     }, this.reconnectTimeoutMs)
   }
 
@@ -1320,6 +1327,7 @@ export class WorkerControlPlane {
     for (const a of this.runs.values()) {
       if (a.workerId !== workerId || !claimed.has(a.spec.runId)) continue
       this.clearReconnectTimer(a)
+      a.detachCause = undefined
       a.ws = newWs
     }
     this.detachOrFailRuns(workerId, oldWs)
@@ -1355,25 +1363,31 @@ export class WorkerControlPlane {
     return false
   }
 
-  /** Lease enforcement: a worker silent for longer than the lease is dead. */
+  /**
+   * Lease enforcement. Silence past the lease means the connection is useless,
+   * not that the worker is dead: a starved container or a stalled network path
+   * looks the same and recovers. So drop the socket and let the runs wait out
+   * the reconnect window, like any other lost connection.
+   */
   private checkLeases(): void {
     const now = Date.now()
     for (const w of [...this.workers.values()]) {
-      if (now - w.lastHeartbeat > this.leaseMs) {
-        this.workers.delete(w.workerId)
-        try {
-          w.ws.close(4001, 'lease expired')
-        } catch {
-          // already closing
-        }
-        console.warn(`[worker-control] Worker lease expired: ${w.workerId}`)
-        this.failRunsOfWorker(w.workerId, 'lost contact (lease expired)', { ws: w.ws })
+      if (now - w.lastHeartbeat <= this.leaseMs) continue
+      this.workers.delete(w.workerId)
+      try {
+        w.ws.close(4001, 'lease expired')
+        // A silent peer will not complete the close handshake.
+        w.ws.terminate()
+      } catch {
+        // already closing
       }
+      console.warn(`[worker-control] Worker lease expired: ${w.workerId}`)
+      this.detachOrFailRuns(w.workerId, w.ws, 'lost contact (lease expired)')
     }
   }
 
   /**
-   * Synthesize failures for every run a dead worker was executing so the
+   * Synthesize failures for every run a refused worker was executing so the
    * orchestrator finalizes them (log, broadcast, publish, cleanup) instead of
    * leaving them "running" forever. Pending assignments reject instead.
    */

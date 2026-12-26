@@ -867,18 +867,134 @@ describe('WorkerControlPlane lease', () => {
     expect(ctx.controlPlane.connectedWorkerCount).toBe(1)
   })
 
-  it('fails a started run when the worker is silent past the lease', async () => {
-    ctx = await startServer({ leaseMs: 80 })
+  /** Stop a client from reading or answering, as a starved worker process does. */
+  function stall(ws: WebSocket): void {
+    ;(ws as unknown as { _socket: { pause: () => void } })._socket.pause()
+  }
+
+  async function startSilentRun(opts: WorkerControlPlaneOptions, runId = SPEC.runId) {
+    ctx = await startServer(opts)
     const worker = await connectWorker(ctx)
-    const exited = new Promise<string>((resolve) => {
-      void ctx.controlPlane.assign(SPEC, {
-        onEvent: () => {},
-        onExit: (status) => resolve(status),
-      })
-    })
+    const events: string[] = []
+    const exits: string[] = []
+    const handlePromise = ctx.controlPlane.assign(
+      { ...SPEC, runId },
+      {
+        onEvent: (ev) => events.push(ev.text ?? ''),
+        onExit: (status) => {
+          exits.push(status)
+        },
+      }
+    )
     await worker.next()
-    worker.ws.send(JSON.stringify({ type: 'run:started', runId: SPEC.runId }))
-    await expect(exited).resolves.toBe('failed')
+    sendJson(worker.ws, { type: 'run:started', runId, sequence: 1 })
+    await handlePromise
+    return { worker, events, exits }
+  }
+
+  it('fails a started run once, naming the lost lease, when a silent worker does not come back', async () => {
+    const { worker, events, exits } = await startSilentRun({ leaseMs: 80, reconnectTimeoutMs: 150 })
+    const closed = expectClose(worker.ws, 2_000)
+    await closed
+    expect(ctx.controlPlane.connectedWorkerCount).toBe(0)
+    expect(exits).toEqual([])
+
+    await vi.waitFor(() => expect(exits).toEqual(['failed']))
+    expect(events).toEqual([
+      '[Conduit: worker w1 lost contact (lease expired) and did not reconnect within 150ms — failing this run.]',
+    ])
+    await new Promise((r) => setTimeout(r, 250))
+    expect(exits).toEqual(['failed'])
+  })
+
+  it('lets a stalled worker resume its run after the lease expired', async () => {
+    const { worker, events, exits } = await startSilentRun({ leaseMs: 80, reconnectTimeoutMs: 2_000 })
+    stall(worker.ws)
+    await waitDisconnected(ctx)
+
+    const resumed = await connectWorker(ctx, { activeRunIds: [SPEC.runId], pendingRunIds: [SPEC.runId] })
+    expect(await resumed.next(500)).toEqual({ type: 'run:resume', runId: SPEC.runId, sequence: 1 })
+    // The first connection's close must not disturb the run now bound to the second.
+    worker.ws.terminate()
+    await new Promise((r) => setTimeout(r, 30))
+    sendJson(resumed.ws, { type: 'run:exit', runId: SPEC.runId, sequence: 2, status: 'completed', exitCode: 0 })
+    await vi.waitFor(() => expect(exits).toEqual(['completed']))
+    expect(events).toEqual([])
+  })
+
+  it('blames an ordinary disconnect, not the old lease, when a recovered worker later drops', async () => {
+    const { worker, events, exits } = await startSilentRun({ leaseMs: 100, reconnectTimeoutMs: 300 })
+    stall(worker.ws)
+    await waitDisconnected(ctx)
+    const resumed = await connectWorker(ctx, { activeRunIds: [SPEC.runId], pendingRunIds: [SPEC.runId] })
+    await resumed.next(500)
+    resumed.ws.terminate()
+    await vi.waitFor(() => expect(exits).toEqual(['failed']))
+    expect(events).toEqual(['[Conduit: worker w1 did not reconnect within 300ms — failing this run.]'])
+  })
+
+  it('gives a preparing run the reconnect window on lease expiry, but not an unacknowledged one', async () => {
+    ctx = await startServer({ leaseMs: 100, reconnectTimeoutMs: 250 })
+    const worker = await connectWorker(ctx)
+    const errors: Record<string, string> = {}
+    for (const runId of ['preparing', 'unacknowledged']) {
+      ctx.controlPlane
+        .assign({ ...SPEC, runId }, { onEvent: () => {}, onExit: () => {} })
+        .catch((err: Error) => (errors[runId] = err.message))
+      await worker.next()
+    }
+    sendJson(worker.ws, {
+      type: 'worker:heartbeat',
+      workerId: 'w1',
+      activeRunIds: [],
+      preparingRunIds: ['preparing'],
+    })
+    await waitDisconnected(ctx)
+    await vi.waitFor(() => expect(errors).toEqual({ unacknowledged: 'Worker w1 lost contact (lease expired)' }))
+    await vi.waitFor(() =>
+      expect(errors.preparing).toBe('Worker w1 lost contact (lease expired) and did not reconnect within 250ms')
+    )
+  })
+
+  it('counts frames received while an earlier one is still being applied as contact', async () => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => (release = resolve))
+    ctx = await startServer({
+      leaseMs: 100,
+      openDeliveryLog: async (logPath, opts) => {
+        const inner = await openDeliveryLog(logPath, opts)
+        return {
+          get cursor() {
+            return inner.cursor
+          },
+          get capped() {
+            return inner.capped
+          },
+          append: async (events, sequence) => {
+            if (sequence === 2) await held
+            return inner.append(events, sequence)
+          },
+        }
+      },
+    })
+    const worker = await connectWorker(ctx)
+    const handle = ctx.controlPlane.assign(SPEC, { onEvent: () => {}, onExit: () => {} })
+    await worker.next()
+    sendJson(worker.ws, { type: 'run:started', runId: SPEC.runId, sequence: 1 })
+    await handle
+    sendJson(worker.ws, { type: 'run:event', runId: SPEC.runId, sequence: 2, events: [] })
+    const beat = setInterval(
+      () => sendJson(worker.ws, { type: 'worker:heartbeat', workerId: 'w1', activeRunIds: [SPEC.runId] }),
+      20
+    )
+    try {
+      await new Promise((r) => setTimeout(r, 300))
+      expect(worker.ws.readyState).toBe(WebSocket.OPEN)
+      expect(ctx.controlPlane.connectedWorkerCount).toBe(1)
+    } finally {
+      clearInterval(beat)
+      release()
+    }
   })
 })
 
