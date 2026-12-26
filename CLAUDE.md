@@ -200,7 +200,10 @@ this guarantee.
 | `CONDUIT_RUN_OVERDUE_MS` | Age at which a run blocking a trigger is reported as an error (default 21600000 / 6h). |
 
 **Worker env**: `CONDUIT_SERVER_URL` (`ws(s)://<host>/ws/worker`),
-`CONDUIT_WORKER_TOKEN`, `CONDUIT_WORKER_ID` (default `<hostname>-<pid>`).
+`CONDUIT_WORKER_TOKEN`, `CONDUIT_WORKER_ID` (default `<hostname>-<pid>`),
+`CONDUIT_WORKER_ONE_SHOT` (`true`/`1`/`yes`), `CONDUIT_WORKER_IDLE_TIMEOUT_MS`
+(one-shot only: exit non-zero if no `run:assign` arrives within this window from
+process start, whether connected or still retrying to connect; default 900000 / 15m).
 
 ## Cloud worker factories (EKS / Fargate)
 

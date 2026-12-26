@@ -101,7 +101,11 @@ describe('conduit-worker process', () => {
     sockets.clear()
   }
 
-  async function start(options: WorkerControlPlaneOptions, oneShot = true): Promise<void> {
+  async function start(
+    options: WorkerControlPlaneOptions,
+    oneShot = true,
+    extraEnv: Record<string, string> = {}
+  ): Promise<void> {
     plane = new WorkerControlPlane({ logsDir: path.join(dir, 'logs'), ...options })
     server = http.createServer()
     server.on('upgrade', (req, socket, head) => {
@@ -125,6 +129,7 @@ describe('conduit-worker process', () => {
         CONDUIT_WORKER_TOKEN: TOKEN,
         CONDUIT_WORKER_ID: WORKER_ID,
         CONDUIT_WORKER_ONE_SHOT: String(oneShot),
+        ...extraEnv,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -232,4 +237,47 @@ describe('conduit-worker process', () => {
     expect(output).not.toMatch(/exited: (failed|completed)/)
     expect(worker.exitCode).toBeNull()
   }, 30_000)
+
+  it('exits non-zero when a one-shot worker connects but never receives an assignment', async () => {
+    await start({}, true, { CONDUIT_WORKER_IDLE_TIMEOUT_MS: '600' })
+    await vi.waitFor(() => expect(plane.connectedWorkerCount).toBe(1), WAIT)
+    const code = await Promise.race([
+      workerExit,
+      new Promise<'still-running'>((resolve) => setTimeout(() => resolve('still-running'), 3_000)),
+    ])
+    expect(code, output).toBe(1)
+  }, 15_000)
+
+  it('exits non-zero when a one-shot worker can never connect at all', async () => {
+    refuseConnections = true
+    await start({}, true, { CONDUIT_WORKER_IDLE_TIMEOUT_MS: '500' })
+    const code = await Promise.race([
+      workerExit,
+      new Promise<'still-running'>((resolve) => setTimeout(() => resolve('still-running'), 3_000)),
+    ])
+    expect(code, output).toBe(1)
+  }, 15_000)
+
+  it('does not exit on the idle limit once a one-shot worker has received an assignment', async () => {
+    await start({}, true, { CONDUIT_WORKER_IDLE_TIMEOUT_MS: '1500' })
+    const { exits, outcome } = assign()
+    await waitForGate('cloning')
+    // Hold the clone past the idle limit; the assignment must stay alive.
+    await new Promise((r) => setTimeout(r, 2_000))
+    expect(worker.exitCode, output).toBeNull()
+
+    openGate('clone-ok')
+    await vi.waitFor(() => expect(outcome.handle, output).toBeDefined(), WAIT)
+    openGate('claude-ok')
+    await vi.waitFor(() => expect(exits).toEqual(['completed']), WAIT)
+    expect(await workerExit).toBe(0)
+  }, 30_000)
+
+  it('does not apply the one-shot idle limit to a pooled worker', async () => {
+    await start({}, false, { CONDUIT_WORKER_IDLE_TIMEOUT_MS: '400' })
+    await vi.waitFor(() => expect(plane.connectedWorkerCount).toBe(1), WAIT)
+    await new Promise((r) => setTimeout(r, 1_000))
+    expect(worker.exitCode, output).toBeNull()
+    expect(plane.connectedWorkerCount).toBe(1)
+  }, 15_000)
 })

@@ -11,9 +11,12 @@
  *   CONDUIT_SERVER_URL    ws(s)://<conduit-host>/ws/worker
  *   CONDUIT_WORKER_TOKEN  shared secret matching the server's token
  * Optional env:
- *   CONDUIT_WORKER_ID         stable identity (default: <hostname>-<pid>)
- *   CONDUIT_WORKER_ONE_SHOT   true/1/yes — accept one assigned run, then exit
- *                             (Fargate). Unset/false keeps pooled reconnect.
+ *   CONDUIT_WORKER_ID               stable identity (default: <hostname>-<pid>)
+ *   CONDUIT_WORKER_ONE_SHOT         true/1/yes — accept one assigned run, then exit
+ *                                   (Fargate). Unset/false keeps pooled reconnect.
+ *   CONDUIT_WORKER_IDLE_TIMEOUT_MS  one-shot only: exit non-zero if no run:assign
+ *                                   arrives within this window from process start
+ *                                   (default: 900000 / 15m).
  *
  * Workers are trusted execution environments: RunSpecs carry resolved secrets
  * (API keys, git tokens, MCP OAuth headers), so the channel must be TLS
@@ -41,7 +44,7 @@ import { deleteMcpConfig } from '../main/utils/mcpConfigFile'
 import { deleteClaudeConfig } from '../main/utils/claudeConfig'
 import { deleteWorkspace } from '../main/execution/workspace'
 import { removeWorktree } from '../server/gitOps'
-import { isWorkerOneShot } from './oneShot'
+import { isWorkerOneShot, startOneShotIdleWatchdog } from './oneShot'
 import { createEventFlushQueue } from './eventFlush'
 import { createReliableDeliveryQueue, type ReliableDeliveryQueue } from './reliableDelivery'
 import {
@@ -118,6 +121,24 @@ let shuttingDown = false
 /** Set on the first run:assign. One-shot workers still reconnect until terminal
  *  delivery is acknowledged; they do not exit on a dropped control plane. */
 let acceptedAssignment = false
+
+const idleWatchdog = startOneShotIdleWatchdog({
+  onTimeout: (timeoutMs) => {
+    if (
+      shuttingDown ||
+      acceptedAssignment ||
+      handles.size > 0 ||
+      preparing.size > 0 ||
+      deliveryQueues.size > 0
+    ) {
+      return
+    }
+    console.error(
+      `[worker] One-shot worker did not receive an assignment within ${timeoutMs}ms — exiting`
+    )
+    void shutdown(1)
+  },
+})
 
 function send(msg: WorkerToServerMessage, timeoutMs?: number): Promise<void> {
   return sendWsJson(ws, msg, timeoutMs)
@@ -385,6 +406,7 @@ async function applyReject(runId: string, reason: string): Promise<void> {
 
 async function expireRecovery(): Promise<void> {
   shuttingDown = true
+  idleWatchdog.cancel()
   policy.cancel()
   const pending = pendingRunIds(handles.keys(), deliveryQueues)
   console.error(
@@ -493,6 +515,7 @@ function connect(): void {
         return
       }
       acceptedAssignment = true
+      idleWatchdog.noteAssigned()
       if (typeof msg.reconnectTimeoutMs === 'number') {
         policy.setTimeoutMs(msg.reconnectTimeoutMs)
       }
@@ -543,6 +566,7 @@ function connect(): void {
 
 const shutdown = createIdempotentShutdown(async (exitCode) => {
   shuttingDown = true
+  idleWatchdog.cancel()
   policy.cancel()
   if (heartbeat) clearInterval(heartbeat)
   heartbeat = null
@@ -550,7 +574,8 @@ const shutdown = createIdempotentShutdown(async (exitCode) => {
   await factory.shutdown()
   handles.clear()
   try {
-    ws?.close(1001, 'worker shutting down')
+    if (ws?.readyState === WebSocket.OPEN) ws.close(1001, 'worker shutting down')
+    else ws?.terminate()
   } catch {
     // best-effort
   }
