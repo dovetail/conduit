@@ -571,6 +571,12 @@ export class WorkerControlPlane {
         })
     })
 
+    // `ws` emits this for an invalid frame and closes the socket itself; without
+    // a listener it would take down the whole server.
+    ws.on('error', (err) => {
+      console.warn(`[worker-control] Socket error from ${workerId ?? 'unidentified worker'}: ${err.message}`)
+    })
+
     ws.on('close', () => {
       closed = true
       if (!workerId) return

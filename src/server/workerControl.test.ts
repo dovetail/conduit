@@ -2215,3 +2215,24 @@ describe('WorkerControlPlane workspace preparation', () => {
     expect(await resumed.next(500)).toEqual({ type: 'run:resume', runId: SPEC.runId, sequence: 1 })
   })
 })
+
+describe('WorkerControlPlane malformed frames', () => {
+  it('drops only the offending connection when a worker sends an invalid WebSocket frame', async () => {
+    const ctx = await startServer({ reconnectTimeoutMs: 100 })
+    const uncaught = vi.fn()
+    process.on('uncaughtException', uncaught)
+    try {
+      const worker = await connectWorker(ctx)
+      // Reserved opcode 0x3 with a zero-length masked payload.
+      ;(worker.ws as unknown as { _socket: { write: (b: Buffer) => void } })._socket.write(
+        Buffer.from([0x83, 0x80, 0, 0, 0, 0])
+      )
+      await waitDisconnected(ctx)
+      expect(uncaught).not.toHaveBeenCalled()
+    } finally {
+      process.off('uncaughtException', uncaught)
+      await ctx.close()
+      delete process.env.CONDUIT_WORKER_TOKEN
+    }
+  })
+})
