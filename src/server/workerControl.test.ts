@@ -769,6 +769,16 @@ describe('WorkerControlPlane', () => {
     await expect(pending).rejects.toThrow(/shutting down|stopped/)
   }, 400)
 
+  it('rejects assignTo and assign immediately after stop() rather than registering a waiter', async () => {
+    ctx.controlPlane.stop()
+    await expect(
+      ctx.controlPlane.assignTo('ghost', SPEC, { onEvent: () => {}, onExit: () => {} }, 60_000)
+    ).rejects.toThrow(/shutting down/)
+    await expect(
+      ctx.controlPlane.assign(SPEC, { onEvent: () => {}, onExit: () => {} })
+    ).rejects.toThrow(/shutting down/)
+  }, 400)
+
   it('cancelAssignTo rejects the waiter so a late hello does not receive run:assign', async () => {
     const pending = ctx.controlPlane.assignTo(
       'fargate-run-1',

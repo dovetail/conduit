@@ -337,6 +337,9 @@ export class WorkerControlPlane {
    * worker is connected, or the assignment times out.
    */
   assign(spec: RunSpec, sink: WorkerEventSink): Promise<WorkerHandle> {
+    if (this.stopped) {
+      return Promise.reject(new Error('Worker control plane is shutting down'))
+    }
     const worker = this.pickWorker(spec.runner)
     if (!worker) {
       return Promise.reject(
@@ -361,6 +364,9 @@ export class WorkerControlPlane {
     sink: WorkerEventSink,
     waitMs?: number
   ): Promise<WorkerHandle> {
+    if (this.stopped) {
+      return Promise.reject(new Error('Worker control plane is shutting down'))
+    }
     const timeoutMs = waitMs ?? this.connectTimeoutMs
     const existing = this.workers.get(workerId)
     if (existing && this.isLiveSocket(existing.ws)) {
@@ -484,6 +490,7 @@ export class WorkerControlPlane {
     } finally {
       this.dispatching.delete(dispatch)
     }
+    if (this.stopped) throw new Error('Worker control plane is shutting down')
     const worker = this.workers.get(workerId)
     if (!worker || !this.isLiveSocket(worker.ws)) {
       if (deadline === undefined) throw new Error(`Worker ${workerId} disconnected`)
