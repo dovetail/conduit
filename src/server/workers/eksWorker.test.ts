@@ -147,6 +147,36 @@ describe('EksWorkerFactory', () => {
     expect(deleteNamespacedJob).toHaveBeenCalledWith(expect.objectContaining({ name: 'conduit-run-run-unstarted' }))
   })
 
+  it('fails a start whose worker reports in while shutdown is already deleting its Job', async () => {
+    const config = resolveEksConfig({
+      CONDUIT_EKS_WORKER_IMAGE: 'conduit:test',
+      CONDUIT_SERVER_URL: 'wss://conduit.example.test/ws/worker',
+    })
+    let started!: (handle: WorkerHandle) => void
+    const assignTo = vi.fn(() => new Promise<WorkerHandle>((resolve) => (started = resolve)))
+    const factory = new EksWorkerFactory(
+      { assignTo } as unknown as WorkerControlPlane,
+      config,
+      batchApi as unknown as BatchV1Api
+    )
+    let finishDelete!: () => void
+    deleteNamespacedJob.mockImplementationOnce(
+      () => new Promise((resolve) => (finishDelete = () => resolve({})))
+    )
+    const outcome = factory
+      .startRun(SPEC, { onEvent: () => {}, onExit: () => {} })
+      .then(() => undefined, (err: unknown) => err)
+    await vi.waitFor(() => expect(assignTo).toHaveBeenCalled())
+
+    const shutdownP = factory.shutdown()
+    started({ runId: SPEC.runId, workerId: 'eks-run-1', ephemeral: false, cancel: async () => {} })
+    await new Promise((r) => setTimeout(r, 10))
+    finishDelete()
+
+    expect(await outcome).toMatchObject({ message: expect.stringMatching(/shutting down/i), retryable: false })
+    await shutdownP
+  })
+
   it('shutdown enforces its deadline when createNamespacedJob never resolves', async () => {
     batchApi.createNamespacedJob.mockImplementationOnce(() => new Promise(() => {}))
     const config = resolveEksConfig({

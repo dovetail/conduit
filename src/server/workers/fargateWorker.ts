@@ -470,7 +470,8 @@ export class FargateWorkerFactory implements WorkerFactory {
         )
       }
       const shutdownErr = new Error(
-        `Fargate worker factory is shutting down; stopped task ${taskArn} for run ${runId}`
+        `Fargate worker factory is shutting down; ` +
+          `${teardownConfirmed ? 'stopped' : 'could not confirm the stop of'} task ${taskArn} for run ${runId}`
       )
       throw teardownConfirmed ? shutdownErr : markNotRetryable(shutdownErr)
     }
@@ -500,6 +501,14 @@ export class FargateWorkerFactory implements WorkerFactory {
 
     try {
       const handle = await this.assignWhenConnected(workerId, spec, wrappedSink, taskArn, runId)
+      if (this.closed && !exited) {
+        // Shutdown counted this run as unstarted and is stopping its task, so
+        // the replacement server must not be left waiting for its worker.
+        void handle.cancel().catch(() => {})
+        throw markNotRetryable(
+          new Error(`Fargate worker factory is shutting down; run ${runId} had only just started`)
+        )
+      }
       if (this.active.has(runId) && !this.stopping.has(taskArn)) {
         this.started.add(runId)
         if (!exited) {
@@ -739,7 +748,9 @@ export class FargateWorkerFactory implements WorkerFactory {
     let interrupted = false
     for (let attempt = 1; attempt <= this.stopAttempts; attempt++) {
       attemptsUsed = attempt
-      if (this.shutdownDeadlineAt !== undefined && Date.now() >= this.shutdownDeadlineAt) {
+      // The first request always goes out: a task that launches after the
+      // deadline would otherwise run on with nobody left to stop it.
+      if (attempt > 1 && this.shutdownDeadlineAt !== undefined && Date.now() >= this.shutdownDeadlineAt) {
         interrupted = true
         lastError = new Error(`Stopping task ${taskArn} interrupted by shutdown`)
         break

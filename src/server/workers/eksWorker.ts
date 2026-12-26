@@ -132,11 +132,13 @@ export class EksWorkerFactory implements WorkerFactory {
     const deleteWhenRecorded = createFinalizeGate(() => {
       void this.deleteJob(jobName, runId)
     }, resolveWorkerReconnectTimeoutMs() + FINALIZE_GRACE_MS)
+    let exited = false
     const wrappedSink: WorkerEventSink = {
       onEvent: (ev) => sink.onEvent(ev),
       onDurableEvent: sink.onDurableEvent ? (ev) => sink.onDurableEvent!(ev) : undefined,
       onError: (err) => sink.onError?.(err),
       onExit: (status, exitCode) => {
+        exited = true
         const result = sink.onExit(status, exitCode)
         deleteWhenRecorded(result)
         return result
@@ -177,6 +179,12 @@ export class EksWorkerFactory implements WorkerFactory {
 
     try {
       const handle = await this.controlPlane.assignTo(workerId, spec, wrappedSink, this.config.connectTimeoutMs)
+      if (this.closed && !exited) {
+        // Shutdown counted this run as unstarted and is deleting its Job, so
+        // the replacement server must not be left waiting for its worker.
+        void handle.cancel().catch(() => {})
+        throw new Error(`EKS worker factory is shutting down; run ${runId} had only just started`)
+      }
       if (this.active.has(runId) && !this.deleting.has(jobName)) {
         this.started.add(runId)
       }

@@ -1554,6 +1554,52 @@ describe('FargateWorkerFactory', () => {
     expect(ecs.of('StopTaskCommand')).toEqual([])
   })
 
+  it('fails a start whose worker reports in while shutdown is already stopping its task', async () => {
+    let started!: (handle: unknown) => void
+    const cancel = vi.fn(async () => {})
+    cp.assignTo.mockImplementation(() => new Promise((resolve) => (started = resolve)))
+    let finishStop!: (value: unknown) => void
+    ecs.stopImpl = () => new Promise((resolve) => (finishStop = resolve))
+    const stopped = ecs.describeResponse
+    ecs.describeResponse = { tasks: [{ taskArn: TASK_ARN, lastStatus: 'RUNNING' }], failures: [] }
+    const startP = factory.startRun(SPEC, sink)
+    const outcome = startP.then(() => undefined, (err: unknown) => err)
+    await vi.waitFor(() => expect(cp.assignTo).toHaveBeenCalled())
+
+    const shutdownP = factory.shutdown()
+    await vi.waitFor(() => expect(finishStop).toBeDefined())
+    started({ runId: SPEC.runId, workerId: 'fargate-run-1', ephemeral: false, cancel })
+    await settle(10)
+    ecs.describeResponse = stopped
+    finishStop({})
+
+    const err = await outcome
+    expect(err).toMatchObject({ message: expect.stringMatching(/shutting down/i), retryable: false })
+    await shutdownP
+    expect(ecs.of('StopTaskCommand')).toHaveLength(1)
+  })
+
+  it('still asks ECS to stop a task that launches after the shutdown deadline', async () => {
+    factory = new FargateWorkerFactory(cp.plane, baseConfig(), ecs as unknown as ECSClient, {
+      uncleanRetryMs: 0,
+      shutdownDeadlineMs: 20,
+    })
+    let finishRunTask!: (value: unknown) => void
+    const original = ecs.send.bind(ecs)
+    ecs.send = async (command) =>
+      command.constructor.name === 'RunTaskCommand'
+        ? new Promise((resolve) => (finishRunTask = resolve))
+        : original(command)
+
+    const startP = factory.startRun(SPEC, sink)
+    await vi.waitFor(() => expect(finishRunTask).toBeDefined())
+    await expect(factory.shutdown()).rejects.toThrow(/deadline/i)
+    finishRunTask({ tasks: [{ taskArn: TASK_ARN }], failures: [] })
+
+    await expect(startP).rejects.toMatchObject({ retryable: false })
+    expect(ecs.of('StopTaskCommand')).toHaveLength(1)
+  })
+
   it('refuses startRun after shutdown without launching a task', async () => {
     await factory.shutdown()
     await expect(factory.startRun(SPEC, sink)).rejects.toThrow(/shutting down/i)
