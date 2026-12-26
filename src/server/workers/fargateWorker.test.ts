@@ -1237,7 +1237,7 @@ describe('FargateWorkerFactory', () => {
     }
     cp.assignTo.mockImplementation(() => new Promise(() => {}))
     await expect(factory.startRun(SPEC, sink)).rejects.toThrow(
-      'stopped before the worker connected: Essential container in task exited ' +
+      'stopped before the run started: Essential container in task exited ' +
         '(container worker exited 137: OutOfMemoryError: Container killed; stop code EssentialContainerExited)'
     )
   })

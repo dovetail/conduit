@@ -534,7 +534,7 @@ export class FargateWorkerFactory implements WorkerFactory {
           const reason = task.stoppedReason?.trim() || 'STOPPED'
           const detail = describeStoppedContainers(task)
           throw new Error(
-            `Fargate task for run ${runId} stopped before the worker connected: ${reason}` +
+            `Fargate task for run ${runId} stopped before the run started: ${reason}` +
               (detail ? ` (${detail})` : '')
           )
         }
