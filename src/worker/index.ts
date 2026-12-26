@@ -58,6 +58,7 @@ import {
   shouldShutdownAfterDelivery,
   shutdownExitCode,
 } from './reconnectPolicy'
+import { createRedrain } from './redrain'
 import { createIdempotentShutdown, sendWsJson } from './wsSend'
 import {
   beginPing,
@@ -84,6 +85,9 @@ if (!SERVER_URL || !TOKEN) {
 /** Delay before removing a finished run's workspace, so executables it spawned
  *  can exit and release file handles first (mirrors the server's cleanup). */
 const WORKSPACE_CLEANUP_DELAY_MS = 30_000
+
+/** Delay before resending frames whose write failed on a live connection. */
+const REDRAIN_DELAY_MS = 1_000
 
 /** Grace for the startup sweep of leftover workspaces from a crashed worker. */
 const STALE_WORKSPACE_GRACE_MS = 6 * 60 * 60 * 1000 // 6h
@@ -113,6 +117,23 @@ let acceptedAssignment = false
 
 function send(msg: WorkerToServerMessage, timeoutMs?: number): Promise<void> {
   return sendWsJson(ws, msg, timeoutMs)
+}
+
+const redrain = createRedrain({
+  delayMs: REDRAIN_DELAY_MS,
+  socket: () => ws,
+  drain: () => {
+    for (const delivery of deliveryQueues.values()) void drainOrDefer(delivery)
+  },
+})
+
+async function sendFrame(frame: WorkerToServerMessage): Promise<void> {
+  try {
+    await send(frame)
+  } catch (err) {
+    redrain.schedule()
+    throw err
+  }
 }
 
 /** Sent on an interval as the lease, and at once when a run is accepted so the
@@ -210,9 +231,10 @@ function maybeExitAfterDelivery(deliveryExpired = false): void {
 
 async function drainOrDefer(delivery: ReliableDeliveryQueue): Promise<void> {
   try {
-    await delivery.drain((frame) => send(frame))
+    await delivery.drain(sendFrame)
   } catch {
-    // Socket write failed; run:resume after reconnect replays unwritten frames.
+    // Socket write failed: sendFrame scheduled a retry, and run:resume after a
+    // reconnect replays whatever is still unwritten.
   }
 }
 
@@ -225,7 +247,7 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
 
   const events = createEventFlushQueue({
     runId,
-    send: (frame) => send(frame),
+    send: sendFrame,
     delivery,
   })
 
@@ -312,7 +334,7 @@ function applyAck(runId: string, sequence: number): void {
 function applyResume(runId: string, sequence: number): void {
   const delivery = deliveryQueues.get(runId)
   if (!delivery) return
-  void replayFromCursor(delivery, sequence, (frame) => send(frame))
+  void replayFromCursor(delivery, sequence, sendFrame)
     .then((accepted) => {
       // Only an accepted cursor means the server adopted this run's delivery,
       // so only then may the outage deadline stop counting.
