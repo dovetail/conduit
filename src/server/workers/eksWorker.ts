@@ -26,7 +26,7 @@ import type { RunSpec, WorkerEventSink, WorkerFactory, WorkerHandle } from '../.
 import type { WorkerControlPlane } from '../workerControl'
 import { WORKER_CONNECT_TIMEOUT_MS } from '../workerControl'
 import { resolveWorkerReconnectTimeoutMs } from '../../shared/workerControl'
-import { createFinalizeGate, resolveWorkerServerUrl } from './cloudConfig'
+import { createFinalizeGate, markNotRetryable, resolveWorkerServerUrl } from './cloudConfig'
 import { reporter } from '../observability'
 
 /** Added to the delivery window before an undelivered exit deletes its Job. */
@@ -149,8 +149,10 @@ export class EksWorkerFactory implements WorkerFactory {
     } catch (err) {
       // Pod never connected / never started — remove the Job so it doesn't
       // keep retrying (backoffLimit 0, but the Job object itself remains).
+      // Background deletion returns before Kubernetes terminates the pod, so
+      // teardown is not confirmed and the failed start must not be retried.
       await this.deleteJob(jobName, runId)
-      throw err
+      throw markNotRetryable(err)
     }
   }
 
@@ -199,23 +201,24 @@ export class EksWorkerFactory implements WorkerFactory {
     }
   }
 
-  private async deleteJob(jobName: string, runId: string): Promise<void> {
+  private async deleteJob(jobName: string, runId: string): Promise<boolean> {
     try {
       await this.batchApi.deleteNamespacedJob({
         name: jobName,
         namespace: this.config.namespace,
         propagationPolicy: 'Background',
       })
+      return true
     } catch (err) {
       // 404 is fine (TTL controller beat us to it); anything else is worth a
       // signal since it leaks cluster resources.
       const status = (err as { statusCode?: number }).statusCode ?? (err as { code?: number }).code
-      if (status !== 404) {
-        console.error(`[workers/eks] Failed to delete Job ${jobName} (run ${runId}):`, err)
-        reporter.captureException(err, {
-          tags: { component: 'workers/eks', op: 'deleteJob', runId },
-        })
-      }
+      if (status === 404) return true
+      console.error(`[workers/eks] Failed to delete Job ${jobName} (run ${runId}):`, err)
+      reporter.captureException(err, {
+        tags: { component: 'workers/eks', op: 'deleteJob', runId },
+      })
+      return false
     }
   }
 

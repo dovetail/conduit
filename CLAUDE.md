@@ -349,10 +349,12 @@ publishes the failure it was holding back. Code: `src/server/runRetry.ts`,
 `scheduleRunRetry` in `src/server/runner.ts`.
 
 **Worker never started** — the same retries cover a triggered run that failed before its
-CLI ran (`src/server/runStartFailure.ts`). Only `eks`/`fargate` qualify, because their
-compute is torn down before the failure is reported. A boolean `retryable` on the
+CLI ran (`src/server/runStartFailure.ts`). Only `fargate` qualifies, because it confirms
+the task has stopped before reporting a failure (when stopping the task fails, the error
+is marked `retryable: false` so two CLIs cannot run; EKS deletes Jobs in the background
+without confirming pod termination). A boolean `retryable` on the
 factory's error decides; otherwise a refused launch (an error with a `cause`) is retried
-only if AWS/Kubernetes marked it temporary. Preparation failures, broken repo
+only if AWS marked it temporary. Preparation failures, broken repo
 credentials or sync, and runs that produced output are never retried.
 
 **Cursor session resume (long runs)** — the run-level retry above deliberately skips runs

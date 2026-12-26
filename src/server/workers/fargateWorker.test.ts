@@ -26,6 +26,7 @@ import {
   type FargateWorkerConfig,
 } from './fargateWorker'
 import { reporter } from '../observability'
+import { isRetryableStartFailure } from '../runStartFailure'
 
 vi.mock('../observability', () => ({
   reporter: { captureException: vi.fn(), captureMessage: vi.fn() },
@@ -1330,8 +1331,29 @@ describe('FargateWorkerFactory', () => {
 
   it('StopTask when assignTo fails', async () => {
     cp.assignTo.mockRejectedValue(new Error('Worker fargate-run-1 did not connect within 50ms'))
-    await expect(factory.startRun(SPEC, sink)).rejects.toThrow(/did not connect/)
+    const err = await factory.startRun(SPEC, sink).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect((err as Error).message).toMatch(/did not connect/)
+    expect(isRetryableStartFailure(err, 'fargate')).toBe(true)
     expect(ecs.of('StopTaskCommand')[0]).toMatchObject({ task: TASK_ARN })
+  })
+
+  it('marks a failed start non-retryable when tearing down the task fails', async () => {
+    factory = new FargateWorkerFactory(cp.plane, baseConfig(), ecs as unknown as ECSClient, {
+      stopAttempts: 1,
+      stopBackoffMs: 1,
+      uncleanRetryMs: 0,
+    })
+    ecs.stopImpl = async () => {
+      throw new Error('ServiceException')
+    }
+    cp.assignTo.mockRejectedValue(new Error('Worker fargate-run-1 did not connect within 50ms'))
+
+    const err = await factory.startRun(SPEC, sink).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect((err as Error).message).toMatch(/did not connect/)
+    expect((err as { retryable?: unknown }).retryable).toBe(false)
+    expect(isRetryableStartFailure(err, 'fargate')).toBe(false)
   })
 
   it('stop is idempotent when the task is already gone', async () => {

@@ -1,11 +1,12 @@
 import type { WorkerFactory } from '../shared/worker'
 
 /**
- * Factories that create compute for one run and tear it down before reporting a
- * failed start, so nothing is left that could still launch the CLI. A pooled
- * worker outlives the run, and a cancel sent while it is still cloning can miss.
+ * Factories that create compute for one run and confirm it has stopped before
+ * reporting a failed start, so nothing is left that could still launch the CLI.
+ * A pooled worker outlives the run, and EKS deletes Jobs in the background
+ * without confirming pod termination.
  */
-const DISPOSABLE_WORKER_KINDS: ReadonlySet<WorkerFactory['kind']> = new Set(['eks', 'fargate'])
+const DISPOSABLE_WORKER_KINDS: ReadonlySet<WorkerFactory['kind']> = new Set(['fargate'])
 
 const TRANSIENT_NETWORK_CODES = new Set([
   'ECONNRESET',

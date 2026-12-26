@@ -65,7 +65,7 @@ import type { RunSpec, WorkerEventSink, WorkerFactory, WorkerHandle } from '../.
 import type { WorkerControlPlane } from '../workerControl'
 import { resolveAssignTimeoutMs, resolveConnectTimeoutMs } from '../workerControl'
 import { resolveWorkerReconnectTimeoutMs } from '../../shared/workerControl'
-import { createFinalizeGate, resolveWorkerServerUrl } from './cloudConfig'
+import { createFinalizeGate, markNotRetryable, resolveWorkerServerUrl } from './cloudConfig'
 import { reporter } from '../observability'
 
 /** Default Fargate allocation: 2 vCPU / 8 GiB. A run can raise memory up to 16 GiB. */
@@ -481,12 +481,14 @@ export class FargateWorkerFactory implements WorkerFactory {
         },
       }
     } catch (err) {
+      let teardownConfirmed = false
       try {
         await this.stopTask(taskArn, runId, 'assignment failed')
+        teardownConfirmed = true
       } catch (stopErr) {
         console.error(`[workers/fargate] Stop after assignment failure also failed (run ${runId}):`, stopErr)
       }
-      throw err
+      throw teardownConfirmed ? err : markNotRetryable(err)
     }
   }
 

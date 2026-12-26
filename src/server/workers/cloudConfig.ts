@@ -6,6 +6,16 @@
 const MAX_TIMER_DELAY_MS = 2_147_483_647
 
 /**
+ * Mark a start failure as non-retryable without mutating the original error.
+ * Used when the factory could not confirm its launched compute stopped, so a
+ * retry could leave two workers running the same agent.
+ */
+export function markNotRetryable(err: unknown): Error {
+  const base = err instanceof Error ? err : new Error(String(err))
+  return Object.assign(new Error(base.message, { cause: base }), { retryable: false as const })
+}
+
+/**
  * Decides when a finished run's compute may be torn down: once its terminal
  * state is recorded. If recording fails, the control plane asks the worker to
  * resend its exit frame, so the worker has to outlive that attempt. `release`
