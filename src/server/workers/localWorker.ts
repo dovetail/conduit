@@ -28,12 +28,16 @@ const STDERR_TAIL_BYTES = 4096
 
 /** Bound per config write after a clone, so prep stays close to the clone's own budget. */
 const CLONE_CONFIG_TIMEOUT_MS = 20_000
+/** How long output may keep arriving after the CLI itself has exited. */
+const STDIO_DRAIN_MS = 10_000
 
 export interface LocalWorkerOptions {
   /** cursor-agent session resumes per run (default from CONDUIT_CURSOR_RESUME_MAX_ATTEMPTS). `0` disables. */
   resumeMaxAttempts?: number
   /** Backoff before resume n, 1-based (tests inject short delays). */
   resumeDelayMs?: (attempt: number) => number
+  /** Wait for leftover output after the CLI exits (tests inject a short one). */
+  stdioDrainMs?: number
 }
 
 /**
@@ -50,10 +54,12 @@ export class LocalWorkerFactory implements WorkerFactory {
   private active = new Map<string, () => void>()
   private readonly resumeMaxAttempts: number
   private readonly resumeDelayMs: (attempt: number) => number
+  private readonly stdioDrainMs: number
 
   constructor(opts: LocalWorkerOptions = {}) {
     this.resumeMaxAttempts = opts.resumeMaxAttempts ?? resolveCursorResumeMaxAttempts()
     this.resumeDelayMs = opts.resumeDelayMs ?? cursorResumeDelayMs
+    this.stdioDrainMs = opts.stdioDrainMs ?? STDIO_DRAIN_MS
   }
 
   async startRun(spec: RunSpec, sink: WorkerEventSink): Promise<WorkerHandle> {
@@ -308,6 +314,18 @@ export class LocalWorkerFactory implements WorkerFactory {
           sink.onEvent({ kind: 'raw', stream: 'stderr', text })
         })
       }
+
+      // 'close' waits for every holder of the output pipes, including anything
+      // the CLI left running in the background, so on its own it can keep a
+      // finished run open for as long as that process lives.
+      proc.on('exit', () => {
+        const drain = setTimeout(() => {
+          console.warn(`[workers/local] Run ${spec.runId}: a leftover process holds the CLI's output open — closing it`)
+          proc.stdout?.destroy()
+          proc.stderr?.destroy()
+        }, this.stdioDrainMs)
+        proc.once('close', () => clearTimeout(drain))
+      })
 
       proc.on('close', (code, signal) => {
         if (

@@ -44,4 +44,14 @@ describe('LocalWorkerFactory CLI process', () => {
     expect(result).toMatchObject({ status: 'failed', code: 3 })
     expect(result.events.some((e) => e.kind === 'raw' && e.text?.includes('invalid api key'))).toBe(true)
   })
+
+  it('ends the run when the CLI exits but a process it left behind holds its output open', async () => {
+    const startedAt = Date.now()
+    const result = await runCli('cat >/dev/null; echo last words >&2; sleep 4 & exit 0', 'go', {
+      stdioDrainMs: 100,
+    })
+    expect(result).toMatchObject({ status: 'completed', code: 0 })
+    expect(Date.now() - startedAt).toBeLessThan(3_000)
+    expect(result.events.some((e) => e.kind === 'raw' && e.text?.includes('last words'))).toBe(true)
+  })
 })
