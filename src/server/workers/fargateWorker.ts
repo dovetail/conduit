@@ -59,7 +59,8 @@ import { fromTemporaryCredentials } from '@aws-sdk/credential-providers'
 import type { RunSpec, WorkerEventSink, WorkerFactory, WorkerHandle } from '../../shared/worker'
 import type { WorkerControlPlane } from '../workerControl'
 import { resolveAssignTimeoutMs, resolveConnectTimeoutMs } from '../workerControl'
-import { resolveWorkerServerUrl } from './cloudConfig'
+import { resolveWorkerReconnectTimeoutMs } from '../../shared/workerControl'
+import { createFinalizeGate, resolveWorkerServerUrl } from './cloudConfig'
 import { reporter } from '../observability'
 
 /** Default Fargate allocation: 2 vCPU / 8 GiB. A run can raise memory up to 16 GiB. */
@@ -113,6 +114,8 @@ const UNCLEAN_RETRY_MS = 30_000
 const SHUTDOWN_DEADLINE_MS = 8_000
 const WATCH_INITIAL_DELAY_MS = 25
 const BACKOFF_CAP_MS = 2_000
+/** Added to the delivery window before an undelivered exit stops its task. */
+const FINALIZE_GRACE_MS = 60_000
 
 /** Test-visible stop/verify policy. Production uses the constants above. */
 export interface FargateStopPolicy {
@@ -124,6 +127,8 @@ export interface FargateStopPolicy {
   /** 0 disables the periodic unclean-task retry timer. */
   uncleanRetryMs?: number
   shutdownDeadlineMs?: number
+  /** Longest a finished run's task may wait for its terminal state to be recorded. */
+  finalizeDeadlineMs?: number
 }
 
 export interface TaskStopSnapshot {
@@ -296,6 +301,7 @@ export class FargateWorkerFactory implements WorkerFactory {
   /** Set while shutdown is in progress so a long deprovision wait cannot outlive it. */
   private shutdownDeadlineAt?: number
   private uncleanTimer?: NodeJS.Timeout
+  private readonly finalizeDeadlineMs: number
 
   constructor(
     private controlPlane: WorkerControlPlane,
@@ -310,6 +316,8 @@ export class FargateWorkerFactory implements WorkerFactory {
     this.stopBackoffMs = stopPolicy?.stopBackoffMs ?? STOP_BACKOFF_MS
     this.uncleanRetryMs = stopPolicy?.uncleanRetryMs ?? UNCLEAN_RETRY_MS
     this.shutdownDeadlineMs = stopPolicy?.shutdownDeadlineMs ?? SHUTDOWN_DEADLINE_MS
+    this.finalizeDeadlineMs =
+      stopPolicy?.finalizeDeadlineMs ?? resolveWorkerReconnectTimeoutMs() + FINALIZE_GRACE_MS
     if (this.uncleanRetryMs > 0) {
       this.uncleanTimer = setInterval(() => this.retryFailedStops(), this.uncleanRetryMs)
       this.uncleanTimer.unref()
@@ -343,13 +351,22 @@ export class FargateWorkerFactory implements WorkerFactory {
 
     this.active.set(runId, taskArn)
 
+    let exitStatus = ''
+    // Stopping the task kills the worker, which until the outcome is recorded
+    // holds the only copy of the terminal frame the server may ask for again.
+    const stopWhenRecorded = createFinalizeGate(() => {
+      if (!this.active.has(runId)) return
+      void this.stopTask(taskArn, runId, `run exited (${exitStatus})`).catch(() => {})
+    }, this.finalizeDeadlineMs)
+
     const wrappedSink: WorkerEventSink = {
       onEvent: (ev) => sink.onEvent(ev),
       onDurableEvent: sink.onDurableEvent ? (ev) => sink.onDurableEvent!(ev) : undefined,
       onError: (err) => sink.onError?.(err),
       onExit: (status, exitCode) => {
+        exitStatus = status
         const result = sink.onExit(status, exitCode)
-        void this.stopTask(taskArn, runId, `run exited (${status})`).catch(() => {})
+        stopWhenRecorded(result)
         return result
       },
     }

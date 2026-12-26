@@ -25,8 +25,12 @@ import { BatchV1Api, KubeConfig } from '@kubernetes/client-node'
 import type { RunSpec, WorkerEventSink, WorkerFactory, WorkerHandle } from '../../shared/worker'
 import type { WorkerControlPlane } from '../workerControl'
 import { WORKER_CONNECT_TIMEOUT_MS } from '../workerControl'
-import { resolveWorkerServerUrl } from './cloudConfig'
+import { resolveWorkerReconnectTimeoutMs } from '../../shared/workerControl'
+import { createFinalizeGate, resolveWorkerServerUrl } from './cloudConfig'
 import { reporter } from '../observability'
+
+/** Added to the delivery window before an undelivered exit deletes its Job. */
+const FINALIZE_GRACE_MS = 60_000
 
 export interface EksWorkerConfig {
   namespace: string
@@ -101,14 +105,19 @@ export class EksWorkerFactory implements WorkerFactory {
     const jobName = `conduit-run-${runId}`
 
     // Delete the Job when the run ends for any reason. Fires into the wrapped
-    // sink so it happens on normal exit, failure, and lease-loss alike.
+    // sink so it happens on normal exit, failure, and lease-loss alike, but not
+    // before the outcome is recorded: the pod holds the only copy of the
+    // terminal frame the server may ask for again.
+    const deleteWhenRecorded = createFinalizeGate(() => {
+      void this.deleteJob(jobName, runId)
+    }, resolveWorkerReconnectTimeoutMs() + FINALIZE_GRACE_MS)
     const wrappedSink: WorkerEventSink = {
       onEvent: (ev) => sink.onEvent(ev),
       onDurableEvent: sink.onDurableEvent ? (ev) => sink.onDurableEvent!(ev) : undefined,
       onError: (err) => sink.onError?.(err),
       onExit: (status, exitCode) => {
         const result = sink.onExit(status, exitCode)
-        void this.deleteJob(jobName, runId)
+        deleteWhenRecorded(result)
         return result
       },
     }

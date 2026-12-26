@@ -1358,4 +1358,36 @@ describe('FargateWorkerFactory', () => {
     await factory.shutdown()
     expect(ecs.of('StopTaskCommand')).toEqual([])
   })
+
+  it('leaves the task running until the outcome is recorded, so the exit frame can be resent', async () => {
+    const outcomes: Array<Promise<void>> = [Promise.reject(new Error('database is down'))]
+    let recorded!: () => void
+    outcomes.push(new Promise<void>((resolve) => (recorded = resolve)))
+    await factory.startRun(SPEC, { onEvent: () => {}, onExit: () => outcomes.shift() })
+
+    await expect(cp.lastSink().onExit('completed', 0)).rejects.toThrow('database is down')
+    await settle(20)
+    expect(ecs.of('StopTaskCommand')).toEqual([])
+
+    void cp.lastSink().onExit('completed', 0)
+    await settle(20)
+    expect(ecs.of('StopTaskCommand')).toEqual([])
+
+    recorded()
+    await vi.waitFor(() => expect(ecs.of('StopTaskCommand')).toHaveLength(1))
+  })
+
+  it('stops the task anyway when the outcome is never recorded', async () => {
+    factory = new FargateWorkerFactory(cp.plane, baseConfig(), ecs as unknown as ECSClient, {
+      uncleanRetryMs: 0,
+      finalizeDeadlineMs: 30,
+    })
+    await factory.startRun(SPEC, { onEvent: () => {}, onExit: () => new Promise(() => {}) })
+    void cp.lastSink().onExit('completed', 0)
+    await vi.waitFor(() => expect(ecs.of('StopTaskCommand')).toHaveLength(1))
+  })
 })
+
+function settle(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
