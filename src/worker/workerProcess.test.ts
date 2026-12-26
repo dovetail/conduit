@@ -46,7 +46,7 @@ exit 0
 `
 
 const CLAUDE_STUB = `#!/bin/sh
-if [ "$1" = --version ]; then exit 0; fi
+if [ "$1" = --version ]; then echo >> "$GATES/version-probes"; exit 0; fi
 echo $$ > "$GATES/claude.pid"
 cat > /dev/null
 trap 'touch "$GATES/claude.terminated"; exit 143' TERM
@@ -189,6 +189,8 @@ describe('conduit-worker process', () => {
     await vi.waitFor(() => expect(exits, output).toEqual(['completed']), WAIT)
     expect(outcome.handle?.runId).toBe(RUN_ID)
     expect(await workerExit).toBe(0)
+    // Probing the CLIs blocks the worker, so reconnecting mid-run must not repeat it.
+    expect(fs.readFileSync(path.join(gates, 'version-probes'), 'utf8')).toBe('\n')
   }, 40_000)
 
   it('stops a run cancelled mid-clone at once and exits', async () => {

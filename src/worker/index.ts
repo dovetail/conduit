@@ -156,12 +156,21 @@ function commandExists(binary: string): boolean {
   }
 }
 
+let capabilities: WorkerCapabilities | null = null
+
+/**
+ * Which runner CLIs are on PATH. Not probed again while runs are in flight: the
+ * probes block the process, for many seconds on a machine busy cloning, and
+ * would hold up the hello that lets the server re-adopt those runs.
+ */
 function detectCapabilities(): WorkerCapabilities {
+  if (capabilities && deliveryQueues.size > 0) return capabilities
   const runners: RunnerType[] = []
   if (commandExists('claude')) runners.push('claude')
   if (commandExists('amp')) runners.push('amp')
   if (commandExists('cursor-agent')) runners.push('cursor')
-  return { runners, version: PROTOCOL_VERSION }
+  capabilities = { runners, version: PROTOCOL_VERSION }
+  return capabilities
 }
 
 /**
