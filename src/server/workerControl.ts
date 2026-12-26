@@ -403,7 +403,7 @@ export class WorkerControlPlane {
         fail: (err) => {
           clearTimeout(assignment.timeout)
           this.clearReconnectTimer(assignment)
-          this.runs.delete(runId)
+          if (this.runs.get(runId) === assignment) this.runs.delete(runId)
           reject(err)
         },
         timeout: setTimeout(
@@ -635,7 +635,7 @@ export class WorkerControlPlane {
             } else if (current?.ws === oldWs || !current) {
               // Half-open / dead peer: move the identity onto this socket. Do not
               // failRunsOfWorker — the reconnecting worker still owns the runs.
-              this.seizeWorkerSocket(msg.workerId, oldWs, ws)
+              this.seizeWorkerSocket(msg.workerId, oldWs, ws, new Set(claimed))
               console.warn(
                 `[worker-control] Worker ${msg.workerId} reclaimed half-open socket ` +
                   `(claimed ${claimed.length} run id(s))`
@@ -1169,7 +1169,8 @@ export class WorkerControlPlane {
         a.ws = null
         continue
       }
-      if (!a.started) {
+      if (!a.started && !a.preparing) {
+        // Nothing says the worker ever received this run, so there is nothing to wait for.
         a.fail(new Error(`Worker ${workerId} disconnected`))
         continue
       }
@@ -1203,8 +1204,13 @@ export class WorkerControlPlane {
     this.clearReconnectTimer(a)
     this.clearExitRedrive(a)
     clearTimeout(a.timeout)
-    this.runs.delete(runId)
     const err = new Error(`Worker ${a.workerId} ${reason}`)
+    if (!a.started) {
+      // The caller is still awaiting the start and reports its rejection.
+      a.fail(err)
+      return
+    }
+    this.runs.delete(runId)
     reporter.captureMessage(err.message, 'warning', {
       tags: { component: 'worker-control', workerId: a.workerId, runId },
     })
@@ -1301,14 +1307,22 @@ export class WorkerControlPlane {
   /**
    * Bind a reconnecting socket over a dead/half-open peer that still owns this
    * workerId's assignments. Updates the registry before tearing down the old
-   * socket so its `close` handler does not detach or fail the runs.
+   * socket so its `close` handler does not detach or fail the runs. A run the
+   * reconnecting worker did not claim is detached instead: bound to a healthy
+   * socket that knows nothing about it, it would stay running forever.
    */
-  private seizeWorkerSocket(workerId: string, oldWs: WebSocket, newWs: WebSocket): void {
+  private seizeWorkerSocket(
+    workerId: string,
+    oldWs: WebSocket,
+    newWs: WebSocket,
+    claimed: Set<string>
+  ): void {
     for (const a of this.runs.values()) {
-      if (a.workerId !== workerId) continue
+      if (a.workerId !== workerId || !claimed.has(a.spec.runId)) continue
       this.clearReconnectTimer(a)
       a.ws = newWs
     }
+    this.detachOrFailRuns(workerId, oldWs)
     const worker = this.workers.get(workerId)
     if (worker && worker.ws === oldWs) {
       worker.ws = newWs

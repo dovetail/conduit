@@ -1961,4 +1961,78 @@ describe('WorkerControlPlane workspace preparation', () => {
     expect(await worker.next(500)).toEqual({ type: 'run:cancel', runId: SPEC.runId })
     expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
   })
+
+  /** Reconnect as the worker does when its clone is still going. */
+  function reconnectPreparing(): Promise<Worker> {
+    return connectWorker(ctx, { pendingRunIds: [SPEC.runId], preparingRunIds: [SPEC.runId] })
+  }
+
+  it('re-adopts a preparing run when the same worker reconnects', async () => {
+    ctx = await startServer({ reconnectTimeoutMs: 2_000 })
+    const { worker, outcome, exits, assignId } = await assignRun()
+    reportPreparing(worker)
+    worker.ws.terminate()
+    await waitDisconnected(ctx)
+    expect(outcome).toEqual({})
+
+    const resumed = await reconnectPreparing()
+    expect(await resumed.next(500)).toEqual({ type: 'run:resume', runId: SPEC.runId, sequence: 0 })
+    sendJson(resumed.ws, { type: 'run:started', runId: SPEC.runId, sequence: 1, assignId, workspacePath: '/tmp/x' })
+    expect(await resumed.next(500)).toEqual({ type: 'run:ack', runId: SPEC.runId, sequence: 1 })
+    await vi.waitFor(() => expect(outcome.handle?.workspacePath).toBe('/tmp/x'))
+
+    sendJson(resumed.ws, { type: 'run:exit', runId: SPEC.runId, sequence: 2, status: 'completed', exitCode: 0 })
+    expect(await resumed.next(500)).toEqual({ type: 'run:ack', runId: SPEC.runId, sequence: 2 })
+    expect(exits).toEqual(['completed'])
+  })
+
+  it('rejects a preparing run once when its worker does not come back', async () => {
+    ctx = await startServer({ reconnectTimeoutMs: 80 })
+    const { worker, outcome, events, exits } = await assignRun()
+    reportPreparing(worker)
+    worker.ws.terminate()
+    await vi.waitFor(() => expect(outcome.error?.message).toMatch(/did not reconnect within 80ms/))
+    expect(ctx.controlPlane.activeAssignmentCount).toBe(0)
+    // The rejected promise is the caller's one failure signal; the sink stays quiet.
+    expect(events).toEqual([])
+    expect(exits).toEqual([])
+
+    // A worker that turns up after that is told to drop the run.
+    const late = await reconnectPreparing()
+    expect(await late.next(500)).toMatchObject({ type: 'run:reject', runId: SPEC.runId })
+  })
+
+  it('keeps the preparation cap running across reconnects', async () => {
+    ctx = await startServer({ reconnectTimeoutMs: 5_000, assignTimeoutMs: 50, prepareTimeoutMs: 250 })
+    const { worker, outcome } = await assignRun()
+    reportPreparing(worker)
+    worker.ws.terminate()
+    await waitDisconnected(ctx)
+    await reconnectPreparing()
+    await vi.waitFor(() => expect(outcome.error?.message).toMatch(/did not finish preparing run run-1 within 250ms/))
+  })
+
+  it('does not hand a run to a takeover connection that never claimed it', async () => {
+    ctx = await startServer({ reconnectTimeoutMs: 150, socketProbeTimeoutMs: 50 })
+    const { worker, exits, assignId } = await assignRun()
+    sendJson(worker.ws, { type: 'run:started', runId: SPEC.runId, sequence: 1, assignId })
+    await worker.next()
+    const other = { ...SPEC, runId: 'run-2' }
+    const otherHandle = ctx.controlPlane.assignTo('w1', other, { onEvent: () => {}, onExit: () => {} })
+    await worker.next()
+    sendJson(worker.ws, { type: 'run:started', runId: 'run-2', sequence: 1 })
+    await otherHandle
+    ;(worker.ws as unknown as { _socket: { pause: () => void } })._socket.pause()
+
+    const replacement = await connectSocket(ctx)
+    sendJson(replacement, {
+      type: 'worker:hello',
+      workerId: 'w1',
+      capabilities: { runners: ['claude'], version: '2' },
+      activeRunIds: ['run-2'],
+      pendingRunIds: ['run-2'],
+    })
+    await vi.waitFor(() => expect(exits).toEqual(['failed']))
+    expect(ctx.controlPlane.activeAssignmentCount).toBe(1)
+  })
 })

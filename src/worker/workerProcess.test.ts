@@ -63,6 +63,7 @@ describe('conduit-worker process', () => {
   let workerExit: Promise<number | null>
   let output = ''
   const sockets = new Set<Socket>()
+  let refuseConnections = false
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conduit-worker-process-'))
@@ -71,6 +72,7 @@ describe('conduit-worker process', () => {
     fs.writeFileSync(path.join(dir, 'bin/git'), GIT_STUB, { mode: 0o755 })
     fs.writeFileSync(path.join(dir, 'bin/claude'), CLAUDE_STUB, { mode: 0o755 })
     output = ''
+    refuseConnections = false
     vi.stubEnv('CONDUIT_WORKER_TOKEN', TOKEN)
   })
 
@@ -93,10 +95,19 @@ describe('conduit-worker process', () => {
   const waitForGate = (name: string): Promise<void> =>
     vi.waitFor(() => expect(gateExists(name), `${name}; worker said:\n${output}`).toBe(true), WAIT)
 
+  function dropConnections(): void {
+    for (const s of sockets) s.destroy()
+    sockets.clear()
+  }
+
   async function start(options: WorkerControlPlaneOptions, oneShot = true): Promise<void> {
     plane = new WorkerControlPlane({ logsDir: path.join(dir, 'logs'), ...options })
     server = http.createServer()
     server.on('upgrade', (req, socket, head) => {
+      if (refuseConnections) {
+        socket.destroy()
+        return
+      }
       sockets.add(socket as Socket)
       plane.handleUpgrade(req, socket, head)
     })
@@ -154,4 +165,29 @@ describe('conduit-worker process', () => {
     await vi.waitFor(() => expect(exits).toEqual(['completed']), WAIT)
     expect(await workerExit).toBe(0)
   }, 30_000)
+
+  it('survives a dropped connection mid-clone, including a clone that finishes during the outage', async () => {
+    await start({ reconnectTimeoutMs: 20_000 })
+    const { exits, outcome } = assign()
+    await waitForGate('cloning')
+
+    dropConnections()
+    await vi.waitFor(() => expect(plane.connectedWorkerCount).toBe(0), WAIT)
+    await vi.waitFor(() => expect(plane.connectedWorkerCount).toBe(1), WAIT)
+    expect(outcome).toEqual({})
+
+    refuseConnections = true
+    dropConnections()
+    await vi.waitFor(() => expect(plane.connectedWorkerCount).toBe(0), WAIT)
+    openGate('clone-ok')
+    await waitForGate('claude.pid')
+    openGate('claude-ok')
+    await vi.waitFor(() => expect(output).toMatch(/exited: completed/), WAIT)
+    expect(outcome).toEqual({})
+
+    refuseConnections = false
+    await vi.waitFor(() => expect(exits, output).toEqual(['completed']), WAIT)
+    expect(outcome.handle?.runId).toBe(RUN_ID)
+    expect(await workerExit).toBe(0)
+  }, 40_000)
 })
