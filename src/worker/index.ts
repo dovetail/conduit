@@ -106,6 +106,7 @@ const handles = new Map<string, WorkerHandle>()
  *  cancel each: there is no handle to cancel until the CLI is spawned. */
 const preparing = new Map<string, () => void>()
 const deliveryQueues = new Map<string, ReliableDeliveryQueue>()
+const memoryWatches = new Map<string, () => void>()
 const rejectedRuns = createRejectedRunLedger()
 const policy = createReconnectPolicy({
   timeoutMs: resolveWorkerReconnectTimeoutMs(),
@@ -287,6 +288,13 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
   })
 
   let ended = false
+  let stopMemoryWatch: () => void = () => {}
+  const stopWatch = (): void => {
+    ended = true
+    if (memoryWatches.get(runId) === stopWatch) memoryWatches.delete(runId)
+    stopMemoryWatch()
+  }
+
   /** Deliver the run's one terminal frame. A later end (a cancelled clone that
    *  still finishes, a CLI killed after its cancel) has nothing left to report. */
   const end = async (
@@ -295,8 +303,7 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
     error?: string
   ): Promise<void> => {
     if (ended) return
-    ended = true
-    stopMemoryWatch()
+    stopWatch()
     if (deliveryQueues.get(runId) !== delivery) return
     const handle = handles.get(runId)
     handles.delete(runId)
@@ -319,9 +326,11 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
     },
   }
 
-  const stopMemoryWatch = startRunMemoryWatch((text) => {
+  stopMemoryWatch = startRunMemoryWatch((text) => {
     sink.onEvent({ kind: 'raw', stream: 'system', text })
   })
+  memoryWatches.get(runId)?.()
+  memoryWatches.set(runId, stopWatch)
 
   // A clone cannot be interrupted, so a cancel reports the run as stopped right
   // away and whatever the clone leads to is discarded below.
@@ -338,6 +347,7 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
   try {
     const handle = await factory.startRun(spec, sink)
     if (cancelled || shuttingDown) {
+      stopWatch()
       await handle.cancel()
       cleanupAfterRun(runId, handle)
       return
@@ -345,8 +355,15 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
     preparing.delete(runId)
     // A run:reject can land while the CLI was still being spawned; installing
     // through the ledger cancels such a handle instead of leaking the process.
-    const installed = await installUnlessRejected(rejectedRuns, runId, handle, handles)
+    const installed = await installUnlessRejected(
+      rejectedRuns,
+      runId,
+      handle,
+      handles,
+      memoryWatches
+    )
     if (!installed) {
+      stopWatch()
       deliveryQueues.delete(runId)
       cleanupAfterRun(runId, handle)
       maybeExitAfterDelivery(true)
@@ -360,7 +377,10 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
     const reason = err instanceof Error ? err.message : String(err)
     const redacted = redactFailureLastLine(redactCredentials(reason)).slice(0, START_ERROR_MAX_CHARS)
     console.error(`[worker] Failed to start run ${runId}: ${redacted}`)
-    if (cancelled) return
+    if (cancelled) {
+      stopWatch()
+      return
+    }
     preparing.delete(runId)
     await end('failed', null, redacted)
   }
@@ -395,7 +415,7 @@ async function applyReject(runId: string, reason: string): Promise<void> {
   console.warn(`[worker] run:reject ${runId}: ${reason}`)
   rejectedRuns.reject(runId)
   preparing.delete(runId)
-  const result = await rejectAssignedRun({ runId, handles, deliveryQueues })
+  const result = await rejectAssignedRun({ runId, handles, deliveryQueues, memoryWatches })
   if (result.handle) {
     rejectedRuns.clear(runId)
     cleanupAfterRun(runId, result.handle)
@@ -414,7 +434,11 @@ async function expireRecovery(): Promise<void> {
   console.error(
     `[worker] Delivery recovery expired — giving up on run(s): ${pending.join(', ') || '(none)'}`
   )
-  const result = await expireDeliveryRecovery({ handles, pendingRunIds: pending })
+  const result = await expireDeliveryRecovery({
+    handles,
+    pendingRunIds: pending,
+    memoryWatches,
+  })
   handles.clear()
   try {
     ws?.close(1001, 'delivery recovery expired')
@@ -570,6 +594,8 @@ const shutdown = createIdempotentShutdown(async (exitCode) => {
   shuttingDown = true
   idleWatchdog.cancel()
   policy.cancel()
+  for (const stop of [...memoryWatches.values()]) stop()
+  memoryWatches.clear()
   if (heartbeat) clearInterval(heartbeat)
   heartbeat = null
   console.log(`[worker] Shutting down — cancelling ${handles.size} active run(s)`)
