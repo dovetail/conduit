@@ -269,13 +269,17 @@ const inFlightPublishes = new Set<Promise<void>>()
 /** Runs still in startup (prepare / worker attach) so shutdown can drain their failure notices. */
 const pendingStarts = new Set<Promise<void>>()
 
+/** Terminal status writes under way; each is followed by its run's notice. */
+const inFlightFinalizes = new Set<Promise<void>>()
+
 /**
- * Wait for unstarted runs (such as those failed by stopWorkerControlPlane) and
- * any in-flight publish notices to finish reporting before flushing observability.
+ * Wait for unstarted runs (such as those failed by stopWorkerControlPlane), runs
+ * whose final status is being saved, and any in-flight publish notices to finish
+ * reporting before flushing observability.
  */
 export async function drainRunNotices(): Promise<void> {
-  while (pendingStarts.size > 0 || inFlightPublishes.size > 0) {
-    await Promise.allSettled([...pendingStarts, ...inFlightPublishes])
+  while (pendingStarts.size > 0 || inFlightFinalizes.size > 0 || inFlightPublishes.size > 0) {
+    await Promise.allSettled([...pendingStarts, ...inFlightFinalizes, ...inFlightPublishes])
   }
 }
 
@@ -723,6 +727,9 @@ export function createRunOrchestration(opts: {
     })()
 
     finalizeInFlight = attempt
+    inFlightFinalizes.add(attempt)
+    const settled = (): void => void inFlightFinalizes.delete(attempt)
+    attempt.then(settled, settled)
     return attempt
   }
 

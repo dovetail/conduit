@@ -640,6 +640,30 @@ describe('server shutdown', () => {
     expect(mocks.publishRunResult).toHaveBeenCalledTimes(2)
   })
 
+  it('drainRunNotices waits for a run whose final status is still being saved', async () => {
+    vi.resetModules()
+    const runner = await import('./runner')
+    let sink!: { onExit: (status: string, exitCode: number) => Promise<void> }
+    mocks.startRun.mockImplementationOnce(async (spec: { runId: string }, s: typeof sink) => {
+      sink = s
+      return makeHandle(spec.runId)
+    })
+    await runner.startRunServer('agent-drain-finalize', broadcast, CRON)
+    let commit!: () => void
+    mocks.statusWriteGate = () => new Promise<void>((resolve) => (commit = resolve))
+    const exited = sink.onExit('completed', 0)
+    await vi.waitFor(() => expect(commit).toBeDefined())
+
+    let drained = false
+    const drainP = runner.drainRunNotices().then(() => (drained = true))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(drained).toBe(false)
+    commit()
+    await exited
+    await drainP
+    expect(mocks.publishRunResult).toHaveBeenCalledOnce()
+  })
+
   it('drainRunNotices waits for unstarted runs failed on shutdown to finish publishing and reporting', async () => {
     vi.resetModules()
     const runner = await import('./runner')
