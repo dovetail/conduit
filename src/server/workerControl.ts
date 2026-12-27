@@ -18,14 +18,17 @@ import type { Duplex } from 'stream'
 import * as path from 'path'
 import type { RunSpec, WorkerEventSink, WorkerHandle, WorkerExitStatus } from '../shared/worker'
 import type { RunEventInit } from '../shared/types'
-import type { ServerToWorkerMessage, WorkerCapabilities } from '../shared/workerControl'
+import type { ServerToWorkerMessage, WorkerCapabilities, WorkerRunExitMessage } from '../shared/workerControl'
 import {
   WORKER_LEASE_MS,
   WORKER_MAX_MESSAGE_BYTES,
+  clampTimerDelayMs,
   parseWorkerToServerMessage,
   resolveWorkerReconnectTimeoutMs,
 } from '../shared/workerControl'
 import { reporter } from './observability'
+import { redactCredentials } from './gitOps'
+import { redactFailureLastLine } from './runFailure'
 import { LOGS_DIR } from '../main/utils/paths'
 import {
   openDeliveryLog,
@@ -36,6 +39,11 @@ import {
 
 const DEFAULT_ASSIGN_TIMEOUT_MS = 120_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 600_000
+/**
+ * Preparation is mostly one git clone, which git itself gets ten minutes for.
+ * This leaves room for a clone that timed out and was retried.
+ */
+const DEFAULT_PREPARE_TIMEOUT_MS = 30 * 60_000
 
 /**
  * Reason sent with `run:reject`. Deliberately generic: a worker that reported a
@@ -48,6 +56,14 @@ const REJECT_REASON = 'run is not recoverable on this server'
 const DEFAULT_EXIT_RETRY_INITIAL_DELAY_MS = 500
 /** Ceiling for the exponential backoff between those re-drives. */
 const DEFAULT_EXIT_RETRY_MAX_DELAY_MS = 15_000
+/**
+ * Maximum time termination, close, lease-expiry, or reconnect-expiry waits for
+ * already-received frames on the socket chain and per-run lock to finish
+ * before failing a run, so a wedged log append cannot block failure forever.
+ */
+const DEFAULT_FRAME_DRAIN_TIMEOUT_MS = 5_000
+/** How many cancelled-before-assignment run ids to remember. */
+const MAX_EARLY_CANCELS = 1_000
 
 /**
  * How long to wait for a WebSocket pong when probing whether a socket that still
@@ -59,12 +75,25 @@ const DEFAULT_SOCKET_PROBE_TIMEOUT_MS = 300
 
 function parsePositiveMs(raw: string | undefined, fallback: number): number {
   const n = Number(raw)
-  return Number.isFinite(n) && n > 0 ? n : fallback
+  return Number.isFinite(n) && n > 0 ? clampTimerDelayMs(n) : fallback
 }
 
-/** How long a run:assign waits for the worker's run:started before failing. */
+function startFailure(workerId: string, msg: WorkerRunExitMessage): Error {
+  const detail = msg.error ? `: ${redactFailureLastLine(redactCredentials(msg.error))}` : ''
+  return new Error(`Worker ${workerId} failed to start run ${msg.runId} (status: ${msg.status})${detail}`)
+}
+
+/**
+ * How long a run:assign waits for the worker to start the run, or to report
+ * that it is preparing it (see `resolvePrepareTimeoutMs`), before failing.
+ */
 export function resolveAssignTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   return parsePositiveMs(env.CONDUIT_WORKER_ASSIGN_TIMEOUT_MS, DEFAULT_ASSIGN_TIMEOUT_MS)
+}
+
+/** Longest a worker may keep reporting a run as preparing, measured from run:assign. */
+export function resolvePrepareTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  return parsePositiveMs(env.CONDUIT_WORKER_PREPARE_TIMEOUT_MS, DEFAULT_PREPARE_TIMEOUT_MS)
 }
 
 /** Default wait for a named worker to connect (Job/Task-per-run factories:
@@ -79,6 +108,8 @@ export const WORKER_CONNECT_TIMEOUT_MS = resolveConnectTimeoutMs()
 /** Optional constructor injection for timeouts and frame limits. */
 export interface WorkerControlPlaneOptions {
   assignTimeoutMs?: number
+  /** Total preparation budget once the worker reports the run as preparing. */
+  prepareTimeoutMs?: number
   connectTimeoutMs?: number
   maxMessageBytes?: number
   /** Lease window; tests inject a short value. Default `WORKER_LEASE_MS`. */
@@ -93,6 +124,8 @@ export interface WorkerControlPlaneOptions {
   exitRetryInitialDelayMs?: number
   /** Ceiling for that backoff (default 15000). */
   exitRetryMaxDelayMs?: number
+  /** Bound on draining queued frames/run locks before failing a run (default 5000). */
+  frameDrainTimeoutMs?: number
   /**
    * Ping/pong wait when deciding whether a duplicate-identity hello may take
    * over a socket that still holds assignments. Tests inject a short value.
@@ -165,6 +198,11 @@ interface Assignment {
   mode: DeliveryMode
   workspacePath?: string
   started: boolean
+  /** The worker reported it accepted this run and is preparing its workspace. */
+  preparing: boolean
+  assignedAt: number
+  /** Kept so a cancel sent while the worker is away reaches it on reconnect. */
+  cancelRequested?: boolean
   /**
    * Highest contiguous sequence durably applied. Tracks the delivery log's
    * cursor for event frames and additionally advances past the terminal frame,
@@ -173,6 +211,12 @@ interface Assignment {
   durableSequence: number
   log: DeliveryLogWriter
   reconnectTimer?: NodeJS.Timeout
+  /** Why the run lost its socket, when it was not an ordinary close. */
+  detachCause?: string
+  /** The worker's terminal result, held until it is saved. */
+  receivedExit?: { status: WorkerExitStatus; exitCode?: number | null; sequence: number }
+  /** The worker cannot resend: a result that failed to save is retried from memory. */
+  workerGone?: boolean
   /** True while sequenced onExit is awaiting durable finalization. */
   exitInFlight?: boolean
   /** Armed re-drive of a terminal frame whose finalization failed. */
@@ -203,13 +247,17 @@ export class WorkerControlPlane {
   private waiters = new Map<
     string,
     {
+      runId: string
       resolve: (worker: ConnectedWorker) => void
       reject: (err: Error) => void
       timer: NodeJS.Timeout
     }
   >()
+  /** Runs picked up for a worker but not sent yet: their delivery log is opening. */
+  private dispatching = new Set<{ workerId: string; runId: string; abort: (err: Error) => void }>()
   private leaseTimer: NodeJS.Timeout
   private readonly assignTimeoutMs: number
+  private readonly prepareTimeoutMs: number
   private readonly connectTimeoutMs: number
   private readonly maxMessageBytes: number
   private readonly leaseMs: number
@@ -218,21 +266,29 @@ export class WorkerControlPlane {
   private readonly runLogMaxBytes: number
   private readonly exitRetryInitialDelayMs: number
   private readonly exitRetryMaxDelayMs: number
+  private readonly frameDrainTimeoutMs: number
   private readonly socketProbeTimeoutMs: number
   private readonly recoverRun?: RecoverRun
   private readonly openLog: OpenDeliveryLog
   private nextAssignmentGeneration = 1
+  /** Runs cancelled while their compute was still launching, before any assign. */
+  private cancelledEarly = new Set<string>()
+  private stopped = false
   /** Timed-out assignment identities; a retry on a new generation is not suppressed. */
   private ignoreNextStarted = new Set<StartedSuppression>()
   /** Terminal sequences already applied; lost-ACK replay is acknowledged without re-finalizing. */
   private finalAcks = new Map<string, { workerId: string; sequence: number }>()
-  /** Replacement-process terminal recoveries: ACK frames without a live sink. */
+  /** Runs over for this server whose worker may still send frames: recovered as
+   *  terminal, or given up on before they started. ACKed without a live sink. */
   private terminalRuns = new Map<string, { workerId: string; durableSequence: number }>()
   /** Per-run serialize of decision+append/sink/cursor/ACK across sockets. */
   private runLocks = new Map<string, Promise<void>>()
+  /** Active message-processing chain per socket (present only while frames are queued/in-flight). */
+  private socketChains = new Map<WebSocket, Promise<void>>()
 
   constructor(options?: WorkerControlPlaneOptions) {
     this.assignTimeoutMs = options?.assignTimeoutMs ?? resolveAssignTimeoutMs()
+    this.prepareTimeoutMs = options?.prepareTimeoutMs ?? resolvePrepareTimeoutMs()
     this.connectTimeoutMs = options?.connectTimeoutMs ?? resolveConnectTimeoutMs()
     this.maxMessageBytes = options?.maxMessageBytes ?? WORKER_MAX_MESSAGE_BYTES
     this.leaseMs = options?.leaseMs ?? WORKER_LEASE_MS
@@ -242,6 +298,7 @@ export class WorkerControlPlane {
     this.exitRetryInitialDelayMs =
       options?.exitRetryInitialDelayMs ?? DEFAULT_EXIT_RETRY_INITIAL_DELAY_MS
     this.exitRetryMaxDelayMs = options?.exitRetryMaxDelayMs ?? DEFAULT_EXIT_RETRY_MAX_DELAY_MS
+    this.frameDrainTimeoutMs = options?.frameDrainTimeoutMs ?? DEFAULT_FRAME_DRAIN_TIMEOUT_MS
     this.socketProbeTimeoutMs = options?.socketProbeTimeoutMs ?? DEFAULT_SOCKET_PROBE_TIMEOUT_MS
     this.recoverRun = options?.recoverRun
     this.openLog = options?.openDeliveryLog ?? openDeliveryLog
@@ -264,6 +321,11 @@ export class WorkerControlPlane {
       socket.destroy()
       return
     }
+    if (this.stopped) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n')
+      socket.destroy()
+      return
+    }
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       this.wss.emit('connection', ws, req)
     })
@@ -279,6 +341,12 @@ export class WorkerControlPlane {
     return this.runs.size
   }
 
+  private refuseAssign(runId: string): Error | undefined {
+    if (this.stopped) return new Error('Worker control plane is shutting down')
+    if (this.cancelledEarly.delete(runId)) return new Error(`Run ${runId} was cancelled`)
+    return undefined
+  }
+
   /**
    * Dispatch a RunSpec to the least-loaded connected worker that supports the
    * runner. Resolves with the run's handle once the worker reports execution
@@ -286,6 +354,8 @@ export class WorkerControlPlane {
    * worker is connected, or the assignment times out.
    */
   assign(spec: RunSpec, sink: WorkerEventSink): Promise<WorkerHandle> {
+    const refusal = this.refuseAssign(spec.runId)
+    if (refusal) return Promise.reject(refusal)
     const worker = this.pickWorker(spec.runner)
     if (!worker) {
       return Promise.reject(
@@ -310,19 +380,25 @@ export class WorkerControlPlane {
     sink: WorkerEventSink,
     waitMs?: number
   ): Promise<WorkerHandle> {
+    const refusal = this.refuseAssign(spec.runId)
+    if (refusal) return Promise.reject(refusal)
     const timeoutMs = waitMs ?? this.connectTimeoutMs
     const existing = this.workers.get(workerId)
-    if (existing) return this.assignToConnected(existing, spec, sink)
+    if (existing && this.isLiveSocket(existing.ws)) {
+      return this.assignToConnected(existing, spec, sink, Date.now() + timeoutMs)
+    }
+    const deadline = Date.now() + timeoutMs
     return new Promise<WorkerHandle>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.waiters.delete(workerId)
         reject(new Error(`Worker ${workerId} did not connect within ${timeoutMs}ms`))
       }, timeoutMs)
       this.waiters.set(workerId, {
+        runId: spec.runId,
         resolve: (worker) => {
           clearTimeout(timer)
           this.waiters.delete(workerId)
-          resolve(this.assignToConnected(worker, spec, sink))
+          resolve(this.assignToConnected(worker, spec, sink, deadline))
         },
         reject: (err) => {
           clearTimeout(timer)
@@ -340,23 +416,101 @@ export class WorkerControlPlane {
    */
   cancelAssignTo(workerId: string, err: Error): void {
     this.waiters.get(workerId)?.reject(err)
+    this.abortDispatches(err, workerId)
     for (const a of [...this.runs.values()]) {
       if (a.workerId !== workerId || a.started) continue
-      this.sendOn(a.ws, { type: 'run:cancel', runId: a.spec.runId })
-      a.fail(err)
+      this.giveUpUnstarted(a, err)
     }
   }
 
+  /**
+   * The infrastructure confirmed this worker's compute is gone, so nothing it
+   * was doing can finish and waiting for it to connect or reconnect is
+   * pointless. Fails each unsettled run once, with `reason` in the error. A
+   * result the worker already delivered stands: the run did end that way.
+   */
+  workerTerminated(workerId: string, reason: string): void {
+    const what = `terminated: ${reason}`
+    const err = new Error(`Worker ${workerId} ${what}`)
+    this.waiters.get(workerId)?.reject(err)
+    this.abortDispatches(err, workerId)
+    const workerWs = this.workers.get(workerId)?.ws ?? null
+    for (const a of [...this.runs.values()]) {
+      if (a.workerId !== workerId) continue
+      if (a.receivedExit) {
+        this.markWorkerGoneOnReceivedExit(a)
+        continue
+      }
+      const ws = a.ws ?? workerWs
+      if (!this.pendingSocketChain(ws) && !this.runLocks.has(a.spec.runId)) {
+        this.applyWorkerTerminated(a, what)
+        continue
+      }
+      // Serialize behind any already-received frame (e.g. run:exit queued behind
+      // a slow log append) so a completed result is never overtaken by termination.
+      void this.drainBeforeSettlement(ws, a.spec.runId).then(() => {
+        if (this.stopped) return
+        this.applyWorkerTerminated(a, what)
+      })
+    }
+  }
+
+  private applyWorkerTerminated(a: Assignment, what: string): void {
+    if (this.runs.get(a.spec.runId) !== a) return
+    if (!a.receivedExit) {
+      this.failDetachedAssignment(a, what)
+      return
+    }
+    this.markWorkerGoneOnReceivedExit(a)
+  }
+
+  private markWorkerGoneOnReceivedExit(a: Assignment): void {
+    const alreadyGone = a.workerGone
+    a.workerGone = true
+    if (a.exitInFlight || alreadyGone) return
+    this.clearReconnectTimer(a)
+    this.clearExitRedrive(a)
+    this.scheduleExitRedrive(a)
+  }
+
+  private abortDispatches(err: Error, workerId?: string): void {
+    for (const d of [...this.dispatching]) {
+      if (workerId === undefined || d.workerId === workerId) d.abort(err)
+    }
+  }
+
+  /**
+   * Send a run to a connected worker. The connection can go away while the
+   * delivery log opens; until the run is sent, a named worker (`deadline` set)
+   * can simply be waited for again.
+   */
   private async assignToConnected(
-    worker: ConnectedWorker,
+    picked: ConnectedWorker,
     spec: RunSpec,
-    sink: WorkerEventSink
+    sink: WorkerEventSink,
+    deadline?: number
   ): Promise<WorkerHandle> {
     const runId = spec.runId
-    // A brand-new assignment starts at cursor 0, so the writer is opened with a
-    // known cursor and never scans the log. Done before run:assign is sent, so
-    // no frame can arrive before the assignment is registered.
-    const log = await this.openDeliveryLogFor(runId, 0)
+    const workerId = picked.workerId
+    let abort!: (err: Error) => void
+    const aborted = new Promise<never>((_, reject) => (abort = reject))
+    const dispatch = { workerId, runId, abort }
+    this.dispatching.add(dispatch)
+    let log: DeliveryLogWriter
+    try {
+      // A brand-new assignment starts at cursor 0, so the writer is opened with a
+      // known cursor and never scans the log. Done before run:assign is sent, so
+      // no frame can arrive before the assignment is registered.
+      log = await Promise.race([this.openDeliveryLogFor(runId, 0), aborted])
+    } finally {
+      this.dispatching.delete(dispatch)
+    }
+    if (this.stopped) throw new Error('Worker control plane is shutting down')
+    const worker = this.workers.get(workerId)
+    if (!worker || !this.isLiveSocket(worker.ws)) {
+      if (deadline === undefined) throw new Error(`Worker ${workerId} disconnected`)
+      return this.assignTo(workerId, spec, sink, Math.max(0, deadline - Date.now()))
+    }
     return new Promise<WorkerHandle>((resolve, reject) => {
       const generation = this.nextAssignmentGeneration++
       const assignId = `${generation}`
@@ -370,6 +524,8 @@ export class WorkerControlPlane {
         recovered: false,
         mode: 'unset',
         started: false,
+        preparing: false,
+        assignedAt: Date.now(),
         durableSequence: log.cursor,
         log,
         settle: (handle) => {
@@ -380,23 +536,17 @@ export class WorkerControlPlane {
         fail: (err) => {
           clearTimeout(assignment.timeout)
           this.clearReconnectTimer(assignment)
-          this.runs.delete(runId)
+          if (this.runs.get(runId) === assignment) this.runs.delete(runId)
           reject(err)
         },
-        timeout: setTimeout(() => {
-          const a = this.runs.get(runId)
-          if (a && !a.started && a.generation === assignment.generation) {
-            if (a.ws) this.ignoreNextStarted.add({ runId, generation: a.generation, ws: a.ws })
-            this.sendOn(a.ws, { type: 'run:cancel', runId })
-            a.fail(
-              new Error(
-                `Worker ${a.workerId} did not start run ${runId} within ${this.assignTimeoutMs}ms`
-              )
-            )
-          }
-        }, this.assignTimeoutMs),
+        timeout: setTimeout(
+          () => this.expireUnstarted(assignment, `did not start run ${runId} within ${this.assignTimeoutMs}ms`),
+          this.assignTimeoutMs
+        ),
       }
       this.runs.set(runId, assignment)
+      this.terminalRuns.delete(runId)
+      this.finalAcks.delete(runId)
       this.sendOn(worker.ws, {
         type: 'run:assign',
         spec,
@@ -404,6 +554,48 @@ export class WorkerControlPlane {
         reconnectTimeoutMs: this.reconnectTimeoutMs,
       })
     })
+  }
+
+  /** Give up on a run whose worker never got it started, and tell the worker to drop it. */
+  private expireUnstarted(a: Assignment, reason: string): void {
+    const runId = a.spec.runId
+    if (this.runs.get(runId) !== a || a.started) return
+    if (a.ws) this.ignoreNextStarted.add({ runId, generation: a.generation, ws: a.ws })
+    this.giveUpUnstarted(a, new Error(`Worker ${a.workerId} ${reason}`))
+  }
+
+  /**
+   * Fail a run that never started and have its worker drop it. The worker still
+   * reports how the run ended, and a one-shot worker exits only once that is
+   * acknowledged, so its frames must keep being answered.
+   */
+  private giveUpUnstarted(a: Assignment, err: Error): void {
+    const runId = a.spec.runId
+    if (this.isLiveSocket(a.ws)) {
+      this.terminalRuns.set(runId, { workerId: a.workerId, durableSequence: a.durableSequence })
+      this.sendOn(a.ws, { type: 'run:cancel', runId })
+    }
+    a.fail(err)
+  }
+
+  /**
+   * The worker says it has these runs and is preparing their workspaces, so the
+   * assign timeout (which catches workers that never picked the run up) no
+   * longer applies. Lease expiry covers a worker that then goes silent; the
+   * preparation budget covers one that stays alive but never finishes.
+   */
+  private notePreparing(ws: WebSocket, runIds: string[]): void {
+    for (const runId of runIds) {
+      const a = this.ownedAssignment(runId, ws)
+      if (!a || a.started || a.preparing) continue
+      a.preparing = true
+      clearTimeout(a.timeout)
+      const budgetMs = Math.max(this.prepareTimeoutMs, this.assignTimeoutMs)
+      a.timeout = setTimeout(
+        () => this.expireUnstarted(a, `did not finish preparing run ${runId} within ${budgetMs}ms`),
+        Math.max(0, a.assignedAt + budgetMs - Date.now())
+      )
+    }
   }
 
   /** Open a run's durable delivery log. `cursor` omitted ⇒ derive it by scan. */
@@ -436,10 +628,44 @@ export class WorkerControlPlane {
     }
   }
 
-  /** Send run:cancel on the currently bound socket (no-op if detached/unbound). */
+  /**
+   * Cancel a run: reject any pending waiter or in-flight dispatch so it is
+   * never assigned, or send run:cancel to its worker (now, or on reconnect).
+   * A run whose compute is still launching is refused once it asks to be assigned.
+   */
   requestCancel(runId: string): void {
+    const err = new Error(`Run ${runId} was cancelled`)
+    let pending = false
+    for (const waiter of [...this.waiters.values()]) {
+      if (waiter.runId !== runId) continue
+      waiter.reject(err)
+      pending = true
+    }
+    for (const d of [...this.dispatching]) {
+      if (d.runId !== runId) continue
+      d.abort(err)
+      pending = true
+    }
     const a = this.runs.get(runId)
-    if (a) this.sendOn(a.ws, { type: 'run:cancel', runId })
+    if (!a) {
+      if (!pending) this.rememberEarlyCancel(runId)
+      return
+    }
+    a.cancelRequested = true
+    this.sendOn(a.ws, { type: 'run:cancel', runId })
+  }
+
+  private rememberEarlyCancel(runId: string): void {
+    this.cancelledEarly.add(runId)
+    if (this.cancelledEarly.size <= MAX_EARLY_CANCELS) return
+    const [oldest] = this.cancelledEarly
+    this.cancelledEarly.delete(oldest!)
+  }
+
+  /** Handle for a run this process holds, including one adopted after a restart. */
+  handleFor(runId: string): WorkerHandle | undefined {
+    const a = this.runs.get(runId)
+    return a && this.buildHandle(runId, a)
   }
 
   private buildHandle(runId: string, assignment: Assignment): WorkerHandle {
@@ -468,13 +694,14 @@ export class WorkerControlPlane {
 
   private onConnection(ws: WebSocket): void {
     let workerId: string | undefined
-    let closed = false
+    let socketClosed = false
     let protocolClose = false
+    let pending = 0
     let chain = Promise.resolve()
 
     const rejectSocket = (code: number, reason: string): void => {
-      if (closed) return
-      closed = true
+      if (protocolClose) return
+      socketClosed = true
       protocolClose = true
       try {
         ws.close(code, reason)
@@ -484,7 +711,12 @@ export class WorkerControlPlane {
     }
 
     ws.on('message', (data) => {
-      chain = chain
+      // Renewed on receipt: frames queue behind slow log and database writes, and
+      // that backlog is this server's delay, not the worker's silence.
+      const sender = workerId ? this.workers.get(workerId) : undefined
+      if (sender?.ws === ws) sender.lastHeartbeat = Date.now()
+      pending++
+      const next = chain
         .then(() => this.handleSocketMessage(ws, data, {
           get workerId() {
             return workerId
@@ -492,7 +724,8 @@ export class WorkerControlPlane {
           set workerId(id: string | undefined) {
             workerId = id
           },
-          closed: () => closed,
+          socketClosed: () => socketClosed,
+          protocolClosed: () => protocolClose,
           rejectSocket,
         }))
         .catch((err) => {
@@ -500,10 +733,24 @@ export class WorkerControlPlane {
             tags: { component: 'worker-control', workerId: workerId ?? 'unknown' },
           })
         })
+        .finally(() => {
+          pending--
+          if (pending === 0 && this.socketChains.get(ws) === next) {
+            this.socketChains.delete(ws)
+          }
+        })
+      chain = next
+      this.socketChains.set(ws, next)
+    })
+
+    // `ws` emits this for an invalid frame and closes the socket itself; without
+    // a listener it would take down the whole server.
+    ws.on('error', (err) => {
+      console.warn(`[worker-control] Socket error from ${workerId ?? 'unidentified worker'}: ${err.message}`)
     })
 
     ws.on('close', () => {
-      closed = true
+      socketClosed = true
       if (!workerId) return
       const w = this.workers.get(workerId)
       if (w?.ws === ws) {
@@ -512,7 +759,7 @@ export class WorkerControlPlane {
           this.failRunsOfWorker(workerId, 'protocol violation', { systemEvent: false, ws })
         } else {
           console.warn(`[worker-control] Worker disconnected: ${workerId}`)
-          this.detachOrFailRuns(workerId, ws)
+          this.detachWorkerSocket(workerId, ws)
         }
       }
     })
@@ -523,11 +770,18 @@ export class WorkerControlPlane {
     data: Buffer | ArrayBuffer | Buffer[] | string,
     ctx: {
       workerId: string | undefined
-      closed: () => boolean
+      socketClosed: () => boolean
+      protocolClosed: () => boolean
       rejectSocket: (code: number, reason: string) => void
     }
   ): Promise<void> {
-    if (ctx.closed()) return
+    if (ctx.protocolClosed()) return
+    if (this.stopped) {
+      // Its runs belong to the replacement server now: adopting them here, or
+      // declining them as unknown, would cost a healthy worker its run.
+      ws.close(1001, 'server shutting down')
+      return
+    }
     if (rawMessageBytes(data) > this.maxMessageBytes) {
       ctx.rejectSocket(1009, 'message too large')
       return
@@ -542,13 +796,10 @@ export class WorkerControlPlane {
       ctx.rejectSocket(1008, 'hello required')
       return
     }
-    if (ctx.workerId) {
-      const w = this.workers.get(ctx.workerId)
-      if (w && w.ws === ws) w.lastHeartbeat = Date.now()
-    }
 
     switch (msg.type) {
       case 'worker:hello': {
+        if (ctx.socketClosed()) break
         if (ctx.workerId && msg.workerId !== ctx.workerId) {
           console.warn(
             `[worker-control] Ignoring identity change on socket ${ctx.workerId} → ${msg.workerId}`
@@ -559,8 +810,8 @@ export class WorkerControlPlane {
           const current = this.workers.get(ctx.workerId)
           if (current && current.ws === ws) {
             current.capabilities = msg.capabilities
-            current.lastHeartbeat = Date.now()
             current.reportedRunIds = new Set(msg.activeRunIds)
+            this.notePreparing(ws, msg.preparingRunIds ?? [])
           }
           break
         }
@@ -575,7 +826,7 @@ export class WorkerControlPlane {
             }
             const oldWs = existing.ws
             const alive = await this.probeSocketAlive(oldWs)
-            if (ctx.closed()) break
+            if (ctx.socketClosed() || this.stopped) break
             // Re-read after the probe await — another hello may have moved the binding.
             const current = this.workers.get(msg.workerId)
             if (current?.ws === ws) {
@@ -590,7 +841,7 @@ export class WorkerControlPlane {
             } else if (current?.ws === oldWs || !current) {
               // Half-open / dead peer: move the identity onto this socket. Do not
               // failRunsOfWorker — the reconnecting worker still owns the runs.
-              this.seizeWorkerSocket(msg.workerId, oldWs, ws)
+              this.seizeWorkerSocket(msg.workerId, oldWs, ws, new Set(claimed))
               console.warn(
                 `[worker-control] Worker ${msg.workerId} reclaimed half-open socket ` +
                   `(claimed ${claimed.length} run id(s))`
@@ -617,20 +868,24 @@ export class WorkerControlPlane {
             `(runners: ${msg.capabilities.runners.join(', ') || 'none'}, v${msg.capabilities.version})`
         )
         this.waiters.get(msg.workerId)?.resolve(this.workers.get(msg.workerId)!)
-        if (ws.readyState !== WebSocket.OPEN || ctx.closed()) {
+        if (ws.readyState !== WebSocket.OPEN || ctx.socketClosed()) {
           this.workers.delete(msg.workerId)
           this.detachOrFailRuns(msg.workerId, ws)
           break
         }
         await this.adoptPendingRuns(msg.workerId, ws, msg.pendingRunIds ?? [])
+        this.notePreparing(ws, msg.preparingRunIds ?? [])
+        for (const runId of [...msg.activeRunIds, ...(msg.preparingRunIds ?? [])]) {
+          if (this.isOverFor(msg.workerId, runId)) this.sendOn(ws, { type: 'run:cancel', runId })
+        }
         break
       }
       case 'worker:heartbeat': {
         const w = ctx.workerId ? this.workers.get(ctx.workerId) : undefined
         if (w && w.ws === ws) {
-          w.lastHeartbeat = Date.now()
           w.reportedRunIds = new Set(msg.activeRunIds)
         }
+        if (ctx.workerId) this.notePreparing(ws, msg.preparingRunIds ?? [])
         break
       }
       case 'run:started': {
@@ -651,14 +906,95 @@ export class WorkerControlPlane {
   private enqueueRunWork<T>(runId: string, work: () => Promise<T>): Promise<T> {
     const prev = this.runLocks.get(runId) ?? Promise.resolve()
     const next = prev.then(work, work)
-    this.runLocks.set(
-      runId,
-      next.then(
-        () => undefined,
-        () => undefined
-      )
+    const tail = next.then(
+      () => undefined,
+      () => undefined
     )
+    this.runLocks.set(runId, tail)
+    void tail.finally(() => {
+      if (this.runLocks.get(runId) === tail) this.runLocks.delete(runId)
+    })
     return next
+  }
+
+  private pendingSocketChain(ws: WebSocket | null | undefined): Promise<void> | undefined {
+    return ws ? this.socketChains.get(ws) : undefined
+  }
+
+  /** Wait for `promise` to settle, returning false if `timeoutMs` elapsed first. */
+  private waitBounded(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+    if (timeoutMs <= 0) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const finish = (completed: boolean): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(completed)
+      }
+      const timer = setTimeout(() => finish(false), timeoutMs)
+      timer.unref?.()
+      promise.then(
+        () => finish(true),
+        () => finish(true)
+      )
+    })
+  }
+
+  /**
+   * Wait for queued frames on `ws` and in-flight work on `runId`'s lock,
+   * bounded so a wedged log append cannot delay failure indefinitely.
+   */
+  private async drainBeforeSettlement(ws: WebSocket | null, runId: string): Promise<void> {
+    const deadline = Date.now() + this.frameDrainTimeoutMs
+    for (;;) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      const targets: Promise<unknown>[] = []
+      const chain = this.pendingSocketChain(ws)
+      if (chain) targets.push(chain)
+      const lock = this.runLocks.get(runId)
+      if (lock) targets.push(lock)
+      if (targets.length === 0) break
+      const completed = await this.waitBounded(Promise.allSettled(targets), remaining)
+      if (!completed) break
+    }
+  }
+
+  /** Drain `ws`'s frame chain and every run lock belonging to runs on it, bounded. */
+  private async drainWorkerSocket(workerId: string, ws: WebSocket): Promise<void> {
+    const deadline = Date.now() + this.frameDrainTimeoutMs
+    for (;;) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      const targets: Promise<unknown>[] = []
+      const chain = this.pendingSocketChain(ws)
+      if (chain) targets.push(chain)
+      for (const a of this.runs.values()) {
+        if (a.workerId !== workerId) continue
+        if (a.ws && a.ws !== ws) continue
+        const lock = this.runLocks.get(a.spec.runId)
+        if (lock) targets.push(lock)
+      }
+      if (targets.length === 0) break
+      const completed = await this.waitBounded(Promise.allSettled(targets), remaining)
+      if (!completed) break
+    }
+  }
+
+  /** Detach a lost socket after letting any already-received frames finish (bounded). */
+  private detachWorkerSocket(workerId: string, ws: WebSocket, cause?: string): void {
+    const hasPendingLock = [...this.runs.values()].some(
+      (a) => a.workerId === workerId && (!a.ws || a.ws === ws) && this.runLocks.has(a.spec.runId)
+    )
+    if (!this.pendingSocketChain(ws) && !hasPendingLock) {
+      this.detachOrFailRuns(workerId, ws, cause)
+      return
+    }
+    void this.drainWorkerSocket(workerId, ws).then(() => {
+      if (this.stopped) return
+      this.detachOrFailRuns(workerId, ws, cause)
+    })
   }
 
   private liveAckSocket(runId: string): WebSocket | null {
@@ -698,8 +1034,16 @@ export class WorkerControlPlane {
     workerId: string | undefined,
     msg: { runId: string; sequence?: number; workspacePath?: string; assignId?: string }
   ): Promise<void> {
-    if (this.ackIfFinalized(ws, workerId, msg.runId, msg.sequence)) return
-    if (this.ackIfTerminalRecovery(ws, workerId, msg.runId, msg.sequence)) return
+    const acked =
+      this.ackIfFinalized(ws, workerId, msg.runId, msg.sequence) ||
+      this.ackIfTerminalRecovery(ws, workerId, msg.runId, msg.sequence)
+    if (acked) {
+      // Older workers ignore a cancel that arrives before their CLI is up.
+      if (this.isOverFor(workerId, msg.runId)) {
+        this.sendOn(ws, { type: 'run:cancel', runId: msg.runId })
+      }
+      return
+    }
     const a = this.ownedAssignment(msg.runId, ws)
     if (!a) return
     if (!a.recovered && msg.assignId && msg.assignId !== a.assignId) return
@@ -719,7 +1063,7 @@ export class WorkerControlPlane {
       return
     }
     const persist = await a.log.append([], msg.sequence)
-    if (persist === 'rejected') return
+    if (persist === 'rejected' || this.runs.get(msg.runId) !== a) return
     if (!a.started) {
       a.workspacePath = msg.workspacePath
       a.settle(this.buildHandle(msg.runId, a))
@@ -749,7 +1093,7 @@ export class WorkerControlPlane {
       return
     }
     const persist = await a.log.append(msg.events, msg.sequence)
-    if (persist === 'rejected') return
+    if (persist === 'rejected' || this.runs.get(msg.runId) !== a) return
     // `capped` means the cursor advanced durably but the events were not
     // written (log at its byte cap) — still stream them live, still ACK.
     if (persist === 'appended' || persist === 'capped') {
@@ -762,7 +1106,7 @@ export class WorkerControlPlane {
   private async handleRunExit(
     ws: WebSocket,
     workerId: string | undefined,
-    msg: { runId: string; sequence?: number; status: WorkerExitStatus; exitCode?: number | null }
+    msg: WorkerRunExitMessage
   ): Promise<void> {
     if (this.ackIfFinalized(ws, workerId, msg.runId, msg.sequence)) return
     if (this.ackIfTerminalRecovery(ws, workerId, msg.runId, msg.sequence)) return
@@ -771,9 +1115,7 @@ export class WorkerControlPlane {
     if (!this.acceptMode(a, msg.sequence !== undefined)) return
     if (msg.sequence === undefined) {
       if (!a.started) {
-        a.fail(
-          new Error(`Worker ${a.workerId} failed to start run ${msg.runId} (status: ${msg.status})`)
-        )
+        a.fail(startFailure(a.workerId, msg))
       } else {
         clearTimeout(a.timeout)
         this.clearReconnectTimer(a)
@@ -789,16 +1131,26 @@ export class WorkerControlPlane {
       return
     }
     if (!a.started) {
-      a.fail(
-        new Error(`Worker ${a.workerId} failed to start run ${msg.runId} (status: ${msg.status})`)
-      )
+      a.fail(startFailure(a.workerId, msg))
       a.durableSequence = msg.sequence
+      this.finalAcks.set(msg.runId, { workerId: a.workerId, sequence: msg.sequence })
       this.sendAck(ws, msg.runId, msg.sequence)
       return
     }
+    a.receivedExit = { status: msg.status, exitCode: msg.exitCode, sequence: msg.sequence }
+    await this.finalizeReceivedExit(a, a.receivedExit, ws)
+  }
+
+  /** Save a terminal result and acknowledge it, or arrange for another attempt. */
+  private async finalizeReceivedExit(
+    a: Assignment,
+    exit: NonNullable<Assignment['receivedExit']>,
+    ws: WebSocket | null
+  ): Promise<void> {
+    const runId = a.spec.runId
     a.exitInFlight = true
     try {
-      await Promise.resolve(a.sink.onExit(msg.status, msg.exitCode))
+      await Promise.resolve(a.sink.onExit(exit.status, exit.exitCode))
     } catch (err) {
       // Terminal state was not persisted. Do not record a final ACK and do not
       // acknowledge, so the worker keeps the frame spooled — but the worker has
@@ -806,14 +1158,15 @@ export class WorkerControlPlane {
       // socket is fine), so the server must ask for it again.
       a.exitInFlight = false
       reporter.captureException(err instanceof Error ? err : new Error(String(err)), {
-        tags: { component: 'worker-control', op: 'runExit', workerId: a.workerId, runId: msg.runId },
+        tags: { component: 'worker-control', op: 'runExit', workerId: a.workerId, runId },
       })
       console.error(
-        `[worker-control] Terminal finalization failed for run ${msg.runId} — ` +
+        `[worker-control] Terminal finalization failed for run ${runId} — ` +
           `leaving the frame unacknowledged for replay:`,
         err
       )
-      if (this.isLiveSocket(a.ws)) {
+      if (this.stopped) return
+      if (a.workerGone || this.isLiveSocket(a.ws)) {
         this.scheduleExitRedrive(a)
       } else {
         // A socket that died mid-finalize skipped arming the detach timer, and
@@ -823,14 +1176,14 @@ export class WorkerControlPlane {
       return
     }
     a.exitInFlight = false
-    a.durableSequence = msg.sequence
-    this.finalAcks.set(msg.runId, { workerId: a.workerId, sequence: msg.sequence })
-    const ackWs = this.liveAckSocket(msg.runId) ?? ws
+    a.durableSequence = exit.sequence
+    this.finalAcks.set(runId, { workerId: a.workerId, sequence: exit.sequence })
+    const ackWs = this.liveAckSocket(runId) ?? ws
     clearTimeout(a.timeout)
     this.clearReconnectTimer(a)
     this.clearExitRedrive(a)
-    this.runs.delete(msg.runId)
-    this.sendAck(ackWs, msg.runId, msg.sequence)
+    this.runs.delete(runId)
+    this.sendAck(ackWs, runId, exit.sequence)
   }
 
   private isLiveSocket(ws: WebSocket | null | undefined): ws is WebSocket {
@@ -867,7 +1220,7 @@ export class WorkerControlPlane {
   private redriveTerminalFrame(a: Assignment): void {
     const runId = a.spec.runId
     if (this.runs.get(runId) !== a) return
-    if (!this.isLiveSocket(a.ws)) {
+    if (!a.workerGone && !this.isLiveSocket(a.ws)) {
       // Disconnected in the meantime: reconnect resume owns recovery now, under
       // the detach deadline, so a stale retry must not shadow it.
       this.clearExitRedrive(a)
@@ -893,7 +1246,14 @@ export class WorkerControlPlane {
       this.abandonTerminalDelivery(a)
       return
     }
-    this.sendOn(a.ws, { type: 'run:resume', runId, sequence: a.durableSequence })
+    if (a.workerGone && a.receivedExit) {
+      const exit = a.receivedExit
+      void this.enqueueRunWork(runId, async () => {
+        if (this.runs.get(runId) === a) await this.finalizeReceivedExit(a, exit, null)
+      })
+    } else {
+      this.sendOn(a.ws, { type: 'run:resume', runId, sequence: a.durableSequence })
+    }
     // Arm the next attempt now: the worker may resend and fail again, or never
     // answer at all, and both cases must stay bounded.
     this.scheduleExitRedrive(a)
@@ -902,12 +1262,13 @@ export class WorkerControlPlane {
   /**
    * Give up on a terminal frame that never became durable. The worker is told
    * so it stops retrying and exits visibly non-zero rather than idling for the
-   * lifetime of its task, and the run is failed through the normal path.
+   * lifetime of its task. Because the terminal result was already passed to the
+   * sink (and the runner retries persisting that true status itself), we drop
+   * the assignment instead of synthesizing a 'failed' outcome.
    */
   private abandonTerminalDelivery(a: Assignment): void {
     const runId = a.spec.runId
     if (this.runs.get(runId) !== a) return
-    this.clearExitRedrive(a)
     const windowMs = this.reconnectTimeoutMs
     console.error(
       `[worker-control] Could not persist the terminal result for run ${runId} ` +
@@ -916,10 +1277,28 @@ export class WorkerControlPlane {
     if (this.isLiveSocket(a.ws)) {
       this.sendOn(a.ws, { type: 'run:reject', runId, reason: REJECT_REASON })
     }
+    if (a.receivedExit) {
+      this.dropReceivedExit(a)
+      return
+    }
     this.failDetachedAssignment(
       a,
       `terminal result could not be persisted within ${windowMs}ms`
     )
+  }
+
+  /**
+   * Drop an assignment whose terminal outcome was already handed to the sink.
+   * The runner retries saving the true status on its own; synthesizing a
+   * failure here would overwrite a completed run with 'failed'.
+   */
+  private dropReceivedExit(a: Assignment): void {
+    const runId = a.spec.runId
+    if (this.runs.get(runId) !== a) return
+    this.clearReconnectTimer(a)
+    this.clearExitRedrive(a)
+    clearTimeout(a.timeout)
+    this.runs.delete(runId)
   }
 
   private clearExitRedrive(a: Assignment): void {
@@ -969,6 +1348,11 @@ export class WorkerControlPlane {
     return true
   }
 
+  /** The run is over here even if the worker has yet to notice. */
+  private isOverFor(workerId: string | undefined, runId: string): boolean {
+    return workerId !== undefined && this.terminalRuns.get(runId)?.workerId === workerId
+  }
+
   private notifyRecoveryOutcome(
     recovered: RecoverRunResult,
     adopted: boolean
@@ -1001,6 +1385,10 @@ export class WorkerControlPlane {
     const done = this.finalAcks.get(runId)
     if (done && done.workerId === workerId) {
       this.sendAck(ws, runId, done.sequence)
+      // The worker ignores an ACK for a frame whose write it saw time out, and
+      // sends nothing until resumed. Asking for the last frame again covers
+      // that; a worker the ACK already satisfied has dropped the run.
+      this.sendOn(ws, { type: 'run:resume', runId, sequence: Math.max(0, done.sequence - 1) })
       return 'bound'
     }
     const existing = this.runs.get(runId)
@@ -1046,12 +1434,17 @@ export class WorkerControlPlane {
     this.clearReconnectTimer(assignment)
     // This resume supersedes any terminal re-drive armed for the old socket.
     this.clearExitRedrive(assignment)
+    assignment.detachCause = undefined
+    assignment.workerGone = false
     assignment.ws = ws
     this.sendOn(ws, {
       type: 'run:resume',
       runId: assignment.spec.runId,
       sequence: assignment.durableSequence,
     })
+    if (assignment.cancelRequested) {
+      this.sendOn(ws, { type: 'run:cancel', runId: assignment.spec.runId })
+    }
   }
 
   private installTerminalRecovery(recovered: RecoveredTerminalRun, ws: WebSocket): void {
@@ -1100,6 +1493,8 @@ export class WorkerControlPlane {
       mode: 'sequenced',
       workspacePath: binding.handle.workspacePath,
       started: true,
+      preparing: false,
+      assignedAt: Date.now(),
       durableSequence: log.cursor,
       log,
       settle: () => {},
@@ -1112,16 +1507,21 @@ export class WorkerControlPlane {
     return true
   }
 
-  private detachOrFailRuns(workerId: string, ws: WebSocket): void {
+  /**
+   * The socket is gone but its worker may not be: hold its runs for one
+   * reconnect window. `cause` is set when the loss was not an ordinary close.
+   */
+  private detachOrFailRuns(workerId: string, ws: WebSocket, cause?: string): void {
     for (const a of [...this.runs.values()]) {
       if (a.workerId !== workerId) continue
       if (a.ws && a.ws !== ws) continue
-      if (a.exitInFlight) {
+      if (a.exitInFlight || a.workerGone) {
         a.ws = null
         continue
       }
-      if (!a.started) {
-        a.fail(new Error(`Worker ${workerId} disconnected`))
+      if (!a.started && !a.preparing) {
+        // Nothing says the worker ever received this run, so there is nothing to wait for.
+        a.fail(new Error(`Worker ${workerId} ${cause ?? 'disconnected'}`))
         continue
       }
       if (!a.ws && a.reconnectTimer) continue
@@ -1130,6 +1530,7 @@ export class WorkerControlPlane {
       // the reconnect resume replaces it under the detach deadline.
       this.clearExitRedrive(a)
       a.ws = null
+      a.detachCause = cause
       this.armReconnectTimer(a)
     }
   }
@@ -1144,18 +1545,44 @@ export class WorkerControlPlane {
 
   private armReconnectTimer(a: Assignment): void {
     a.reconnectTimer = setTimeout(() => {
-      this.failDetachedAssignment(a, `did not reconnect within ${this.reconnectTimeoutMs}ms`)
+      a.reconnectTimer = undefined
+      const lapsed = `did not reconnect within ${this.reconnectTimeoutMs}ms`
+      const reason = a.detachCause ? `${a.detachCause} and ${lapsed}` : lapsed
+      const workerWs = this.workers.get(a.workerId)?.ws ?? null
+      if (!this.pendingSocketChain(workerWs) && !this.runLocks.has(a.spec.runId)) {
+        this.expireDetachedAssignment(a, reason)
+        return
+      }
+      void this.drainBeforeSettlement(workerWs, a.spec.runId).then(() => {
+        if (this.stopped) return
+        this.expireDetachedAssignment(a, reason)
+      })
     }, this.reconnectTimeoutMs)
+  }
+
+  private expireDetachedAssignment(a: Assignment, reason: string): void {
+    if (this.runs.get(a.spec.runId) !== a) return
+    if (a.ws !== null) return
+    this.failDetachedAssignment(a, reason)
   }
 
   private failDetachedAssignment(a: Assignment, reason: string): void {
     const runId = a.spec.runId
     if (this.runs.get(runId) !== a) return
+    if (a.receivedExit) {
+      this.dropReceivedExit(a)
+      return
+    }
     this.clearReconnectTimer(a)
     this.clearExitRedrive(a)
     clearTimeout(a.timeout)
-    this.runs.delete(runId)
     const err = new Error(`Worker ${a.workerId} ${reason}`)
+    if (!a.started) {
+      // The caller is still awaiting the start and reports its rejection.
+      a.fail(err)
+      return
+    }
+    this.runs.delete(runId)
     reporter.captureMessage(err.message, 'warning', {
       tags: { component: 'worker-control', workerId: a.workerId, runId },
     })
@@ -1252,14 +1679,23 @@ export class WorkerControlPlane {
   /**
    * Bind a reconnecting socket over a dead/half-open peer that still owns this
    * workerId's assignments. Updates the registry before tearing down the old
-   * socket so its `close` handler does not detach or fail the runs.
+   * socket so its `close` handler does not detach or fail the runs. A run the
+   * reconnecting worker did not claim is detached instead: bound to a healthy
+   * socket that knows nothing about it, it would stay running forever.
    */
-  private seizeWorkerSocket(workerId: string, oldWs: WebSocket, newWs: WebSocket): void {
+  private seizeWorkerSocket(
+    workerId: string,
+    oldWs: WebSocket,
+    newWs: WebSocket,
+    claimed: Set<string>
+  ): void {
     for (const a of this.runs.values()) {
-      if (a.workerId !== workerId) continue
+      if (a.workerId !== workerId || !claimed.has(a.spec.runId)) continue
       this.clearReconnectTimer(a)
+      a.detachCause = undefined
       a.ws = newWs
     }
+    this.detachWorkerSocket(workerId, oldWs)
     const worker = this.workers.get(workerId)
     if (worker && worker.ws === oldWs) {
       worker.ws = newWs
@@ -1292,25 +1728,31 @@ export class WorkerControlPlane {
     return false
   }
 
-  /** Lease enforcement: a worker silent for longer than the lease is dead. */
+  /**
+   * Lease enforcement. Silence past the lease means the connection is useless,
+   * not that the worker is dead: a starved container or a stalled network path
+   * looks the same and recovers. So drop the socket and let the runs wait out
+   * the reconnect window, like any other lost connection.
+   */
   private checkLeases(): void {
     const now = Date.now()
     for (const w of [...this.workers.values()]) {
-      if (now - w.lastHeartbeat > this.leaseMs) {
-        this.workers.delete(w.workerId)
-        try {
-          w.ws.close(4001, 'lease expired')
-        } catch {
-          // already closing
-        }
-        console.warn(`[worker-control] Worker lease expired: ${w.workerId}`)
-        this.failRunsOfWorker(w.workerId, 'lost contact (lease expired)', { ws: w.ws })
+      if (now - w.lastHeartbeat <= this.leaseMs) continue
+      this.workers.delete(w.workerId)
+      try {
+        w.ws.close(4001, 'lease expired')
+        // A silent peer will not complete the close handshake.
+        w.ws.terminate()
+      } catch {
+        // already closing
       }
+      console.warn(`[worker-control] Worker lease expired: ${w.workerId}`)
+      this.detachWorkerSocket(w.workerId, w.ws, 'lost contact (lease expired)')
     }
   }
 
   /**
-   * Synthesize failures for every run a dead worker was executing so the
+   * Synthesize failures for every run a refused worker was executing so the
    * orchestrator finalizes them (log, broadcast, publish, cleanup) instead of
    * leaving them "running" forever. Pending assignments reject instead.
    */
@@ -1324,6 +1766,10 @@ export class WorkerControlPlane {
       if (a.workerId !== workerId) continue
       if (opts.ws && a.ws !== opts.ws) continue
       if (a.exitInFlight) continue
+      if (a.receivedExit) {
+        this.dropReceivedExit(a)
+        continue
+      }
       const err = new Error(`Worker ${workerId} ${reason}`)
       reporter.captureMessage(err.message, 'warning', {
         tags: { component: 'worker-control', workerId, runId },
@@ -1354,11 +1800,13 @@ export class WorkerControlPlane {
    * cursor (or fails them once the reconnect window lapses).
    */
   stop(): void {
+    this.stopped = true
     clearInterval(this.leaseTimer)
     for (const waiter of [...this.waiters.values()]) {
       waiter.reject(new Error('Worker control plane is shutting down'))
     }
     this.waiters.clear()
+    this.abortDispatches(new Error('Worker control plane is shutting down'))
     for (const a of [...this.runs.values()]) {
       this.clearReconnectTimer(a)
       this.clearExitRedrive(a)
@@ -1373,9 +1821,10 @@ export class WorkerControlPlane {
         )
       }
     }
-    for (const w of this.workers.values()) {
+    // Includes sockets that have not said hello yet.
+    for (const ws of this.wss.clients) {
       try {
-        w.ws.close(1001, 'server shutting down')
+        ws.close(1001, 'server shutting down')
       } catch {
         // best-effort
       }
@@ -1384,6 +1833,7 @@ export class WorkerControlPlane {
     this.ignoreNextStarted.clear()
     this.finalAcks.clear()
     this.terminalRuns.clear()
+    this.cancelledEarly.clear()
   }
 }
 

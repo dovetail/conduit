@@ -10,7 +10,8 @@
  *
  * Flow:
  *   worker → server  worker:hello      (on (re)connect, with capabilities)
- *   worker → server  worker:heartbeat  (every 30s, with active run ids — the lease)
+ *   worker → server  worker:heartbeat  (every 30s, with active run ids — the lease;
+ *                                       also right after accepting a run:assign)
  *   server → worker  run:assign        (dispatch a RunSpec)
  *   worker → server  run:started       (workspace resolved, execution live)
  *   worker → server  run:event         (batched structured events)
@@ -26,7 +27,8 @@
  *
  * Lease semantics: if the server hears nothing from a worker (hello, heartbeat,
  * run:started, run:event, or run:exit) for longer than the lease window, it
- * treats the worker as dead and fails its active runs. Inbound run:event
+ * drops the connection and holds the worker's runs for the reconnect window, as
+ * after any other disconnect. Inbound run:event
  * frames count as liveness so a busy worker whose heartbeats are queued
  * behind large event sends is not expired.
  */
@@ -51,12 +53,21 @@ export interface WorkerHelloMessage {
   activeRunIds: string[]
   /** Run ids with unacked delivery, including local-complete runs waiting for ACK. */
   pendingRunIds?: string[]
+  /** Accepted runs whose workspace is still being prepared (see the heartbeat). */
+  preparingRunIds?: string[]
 }
 
 export interface WorkerHeartbeatMessage {
   type: 'worker:heartbeat'
   workerId: string
   activeRunIds: string[]
+  /**
+   * Accepted runs still preparing their workspace — a clone of a large monorepo
+   * takes minutes, all of it before run:started. A field rather than a message
+   * type because servers close the socket on a type they do not know, but
+   * ignore an extra field.
+   */
+  preparingRunIds?: string[]
 }
 
 export interface WorkerRunStartedMessage {
@@ -84,6 +95,8 @@ export interface WorkerRunExitMessage {
   sequence?: number
   status: WorkerExitStatus
   exitCode?: number | null
+  /** Why the run could not be started. Credentials are already redacted. */
+  error?: string
 }
 
 /** Sequenced run frames retained by the worker until the server ACKs them. */
@@ -240,7 +253,8 @@ export function parseWorkerToServerMessage(raw: string): WorkerMessageParseResul
         !isStringArray(value.capabilities.runners) ||
         typeof value.capabilities.version !== 'string' ||
         !isStringArray(value.activeRunIds) ||
-        (value.pendingRunIds !== undefined && !isStringArray(value.pendingRunIds))
+        (value.pendingRunIds !== undefined && !isStringArray(value.pendingRunIds)) ||
+        (value.preparingRunIds !== undefined && !isStringArray(value.preparingRunIds))
       ) {
         return { ok: false, error: 'invalid' }
       }
@@ -255,16 +269,27 @@ export function parseWorkerToServerMessage(raw: string): WorkerMessageParseResul
           },
           activeRunIds: value.activeRunIds,
           pendingRunIds: isStringArray(value.pendingRunIds) ? value.pendingRunIds : [],
+          preparingRunIds: value.preparingRunIds,
         },
       }
     }
     case 'worker:heartbeat': {
-      if (typeof value.workerId !== 'string' || value.workerId.length === 0 || !isStringArray(value.activeRunIds)) {
+      if (
+        typeof value.workerId !== 'string' ||
+        value.workerId.length === 0 ||
+        !isStringArray(value.activeRunIds) ||
+        (value.preparingRunIds !== undefined && !isStringArray(value.preparingRunIds))
+      ) {
         return { ok: false, error: 'invalid' }
       }
       return {
         ok: true,
-        message: { type: 'worker:heartbeat', workerId: value.workerId, activeRunIds: value.activeRunIds },
+        message: {
+          type: 'worker:heartbeat',
+          workerId: value.workerId,
+          activeRunIds: value.activeRunIds,
+          preparingRunIds: value.preparingRunIds,
+        },
       }
     }
     case 'run:started': {
@@ -333,6 +358,7 @@ export function parseWorkerToServerMessage(raw: string): WorkerMessageParseResul
           sequence: sequence.sequence,
           status: value.status as WorkerExitStatus,
           exitCode: value.exitCode as number | null | undefined,
+          error: typeof value.error === 'string' ? value.error : undefined,
         },
       }
     }

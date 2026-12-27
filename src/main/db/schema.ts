@@ -260,4 +260,5 @@ export const runs = pgTable('runs', {
   workerKind: text('worker_kind'),
   workerId: text('worker_id'),
   usage: text('usage'),
+  credentialSources: text('credential_sources'),
 })

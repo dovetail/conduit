@@ -380,6 +380,21 @@ function cleanupPidsForTask(task = {}) {
   return [...new Set([n.pgid, n.supervisorPid, n.workerPid].filter((pid) => Number.isInteger(pid) && pid > 0))]
 }
 
+/**
+ * What ECS records about a task whose container ran and exited. A group killed
+ * with SIGKILL takes the supervisor along, so no exit was written: that is 137.
+ */
+function stopDetails(task) {
+  const n = normalizeTask(task)
+  if (n.lastStatus !== 'STOPPED' || !n.supervisorPid) return {}
+  const exitCode = n.signal === 'SIGKILL' ? 137 : (n.exitCode ?? 137)
+  return {
+    stoppedReason: 'Essential container in task exited',
+    stopCode: 'EssentialContainerExited',
+    containers: [{ name: 'worker', lastStatus: 'STOPPED', exitCode }],
+  }
+}
+
 function killProcessGroup(pid, signal = 'SIGKILL') {
   if (!pid) return
   try {
@@ -662,6 +677,7 @@ function createFakeEcsClient() {
           taskArn: arn,
           lastStatus: task.lastStatus,
           desiredStatus: task.lastStatus === 'STOPPED' ? 'STOPPED' : 'RUNNING',
+          ...stopDetails(task),
         })
       }
     }

@@ -197,7 +197,8 @@ export async function installUnlessRejected<H extends { cancel(): Promise<void> 
   ledger: RejectedRunLedger,
   runId: string,
   handle: H,
-  handles: Map<string, H>
+  handles: Map<string, H>,
+  memoryWatches?: Map<string, () => void>
 ): Promise<boolean> {
   if (!ledger.isRejected(runId)) {
     handles.set(runId, handle)
@@ -205,8 +206,16 @@ export async function installUnlessRejected<H extends { cancel(): Promise<void> 
   }
   ledger.clear(runId)
   handles.delete(runId)
+  stopWatch(memoryWatches, runId)
   await handle.cancel()
   return false
+}
+
+function stopWatch(memoryWatches: Map<string, () => void> | undefined, runId: string): void {
+  const stop = memoryWatches?.get(runId)
+  if (!stop) return
+  memoryWatches!.delete(runId)
+  stop()
 }
 
 /** Union of executing run IDs and runs that still have unacked delivery. */
@@ -268,10 +277,12 @@ export async function rejectAssignedRun<H extends { cancel(): Promise<void> }>(o
   runId: string
   handles: Map<string, H>
   deliveryQueues: Map<string, unknown>
+  memoryWatches?: Map<string, () => void>
 }): Promise<{ cancelled: boolean; removed: boolean; handle?: H }> {
   const handle = opts.handles.get(opts.runId)
   const removed = opts.deliveryQueues.delete(opts.runId)
   opts.handles.delete(opts.runId)
+  stopWatch(opts.memoryWatches, opts.runId)
   if (handle) await handle.cancel()
   return { cancelled: Boolean(handle), removed, handle }
 }
@@ -309,8 +320,12 @@ export async function replayFromCursor(
 export async function expireDeliveryRecovery(opts: {
   handles: Map<string, { cancel(): Promise<void> }>
   pendingRunIds: string[]
+  memoryWatches?: Map<string, () => void>
 }): Promise<{ cancelledRunIds: string[]; exitCode: 1; pendingRunIds: string[] }> {
   const cancelledRunIds = [...opts.handles.keys()]
+  if (opts.memoryWatches) {
+    for (const runId of [...opts.memoryWatches.keys()]) stopWatch(opts.memoryWatches, runId)
+  }
   await Promise.allSettled([...opts.handles.values()].map((handle) => handle.cancel()))
   return { cancelledRunIds, exitCode: 1, pendingRunIds: opts.pendingRunIds }
 }

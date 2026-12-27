@@ -10,15 +10,18 @@ import type { ExecutionRun, RunnerType, RunStatus } from '../shared/types'
 import type { WorkerHandle } from '../shared/worker'
 import type { RecoverableRunBinding, RecoverRunResult } from './workerControl'
 import { peekWorkerControlPlane } from './workerControl'
-import { getRun, getOrphanedRuns, updateRun, updateRunIfRunning } from '../main/db/queries/runs'
+import { getRun, getOrphanedRuns, getRunCredentialSources } from '../main/db/queries/runs'
 import { getAgent } from '../main/db/queries/agents'
 import { readHighestContiguousSequence } from './runDeliveryLog'
 import {
-  appendRunLog,
   createRunOrchestration,
+  failOrphanedRun,
   getActiveRunIds,
-  notifyRunFinalized,
+  setReconnectingRunLookup,
+  startMcpAuthRefresh,
+  startRepoTokenRefresh,
   type BroadcastFn,
+  type RunOrchestration,
 } from './runner'
 import { reporter } from './observability'
 
@@ -47,17 +50,28 @@ export interface OrphanReconcileHandle {
 type ExpiryClaim = 'pending' | 'adopting' | 'adopted' | 'expiring'
 
 interface PendingExpiry {
-  timer: NodeJS.Timeout
+  timer: NodeJS.Timeout | undefined
   claim: ExpiryClaim
+  adoptingCount: number
   expiredWhileAdopting: boolean
   run: ExecutionRun
   reconnectTimeoutMs: number
   broadcast: BroadcastFn
 }
 
+interface PendingImmediateRetry {
+  timer: NodeJS.Timeout | undefined
+  run: ExecutionRun
+  text: string
+  broadcast: BroadcastFn
+}
+
 const recoveredBindings = new Map<string, RecoverableRunBinding>()
 const pendingExpiry = new Map<string, PendingExpiry>()
+const pendingImmediateRetries = new Map<string, PendingImmediateRetry>()
 let activeReconcile: OrphanReconcileHandle | null = null
+
+setReconnectingRunLookup((runId) => pendingExpiry.has(runId))
 
 function recoverableKindSet(kinds?: readonly string[]): Set<string> {
   return new Set(kinds ?? DEFAULT_RECOVERABLE_KINDS)
@@ -94,11 +108,13 @@ function clearExpiry(runId: string): void {
   pendingExpiry.delete(runId)
 }
 
-function beginAdoption(runId: string): void {
+function beginAdoption(runId: string): boolean {
   const pending = pendingExpiry.get(runId)
-  if (!pending) return
-  if (pending.claim === 'adopted' || pending.claim === 'expiring') return
+  if (!pending) return true
+  if (pending.claim === 'adopted' || pending.claim === 'expiring') return false
   pending.claim = 'adopting'
+  pending.adoptingCount += 1
+  return true
 }
 
 /** Live recovery stays `adopting` until onAdopted/onAbandoned. */
@@ -106,9 +122,11 @@ function abandonAdoption(runId: string): void {
   const pending = pendingExpiry.get(runId)
   if (!pending) return
   if (pending.claim === 'adopted' || pending.claim === 'expiring') return
+  pending.adoptingCount = Math.max(0, pending.adoptingCount - 1)
+  if (pending.adoptingCount > 0) return
   pending.claim = 'pending'
   if (!pending.expiredWhileAdopting) return
-  void failUnadoptedRemote(pending.run, pending.reconnectTimeoutMs, pending.broadcast)
+  void expireUnadopted(pending)
 }
 
 export function stopOrphanReconciliation(): void {
@@ -120,59 +138,81 @@ function reconnectExpiryMessage(reconnectTimeoutMs: number): string {
   return `Run did not finish — remote worker did not reconnect within ${reconnectTimeoutMs}ms after the Conduit server restarted.`
 }
 
-async function failUnadoptedRemote(
-  run: ExecutionRun,
-  reconnectTimeoutMs: number,
-  broadcast: BroadcastFn
-): Promise<void> {
-  const pending = pendingExpiry.get(run.id)
-  if (!pending) return
-  if (pending.claim === 'adopting' || pending.claim === 'adopted') {
+/** Wait before failing an expired run again when the database refused the first try. */
+const EXPIRY_RETRY_MS = 30_000
+
+function armExpiry(pending: PendingExpiry, delayMs: number): void {
+  clearTimeout(pending.timer)
+  pending.timer = setTimeout(() => void expireUnadopted(pending), delayMs)
+  pending.timer.unref()
+}
+
+/**
+ * Fail a run whose worker did not return in time. The entry stays pending, with
+ * a timer armed, until the run is adopted or its record is no longer `running`:
+ * nothing else would ever close it.
+ */
+async function expireUnadopted(pending: PendingExpiry): Promise<void> {
+  const { run, reconnectTimeoutMs, broadcast } = pending
+  if (pendingExpiry.get(run.id) !== pending) return
+  if (pending.claim === 'adopting' && !pending.expiredWhileAdopting) {
+    // An adoption in progress decides the outcome, but one that dies partway
+    // reports nothing, so it only gets one more window.
     pending.expiredWhileAdopting = true
+    armExpiry(pending, reconnectTimeoutMs)
     return
   }
-  if (pending.claim !== 'pending') return
+  if (pending.claim === 'adopted' || pending.claim === 'expiring') return
   pending.claim = 'expiring'
+  pending.adoptingCount = 0
 
-  const current = await getRun(run.id)
-  if (pending.claim !== 'expiring') return
-  if (!current || current.status !== 'running') {
-    pendingExpiry.delete(run.id)
-    return
-  }
-  if (getActiveRunIds().has(run.id)) {
+  try {
+    const current = await getRun(run.id)
+    if (pendingExpiry.get(run.id) !== pending) return
+    if (current?.status === 'running' && !getActiveRunIds().has(run.id)) {
+      const text = reconnectExpiryMessage(reconnectTimeoutMs)
+      if (await failOrphanedRun(run, text, broadcast)) {
+        reporter.captureMessage(text, 'warning', {
+          tags: { component: 'server', op: 'orphanReconcile', runId: run.id },
+          extra: { workerId: run.workerId, workerKind: run.workerKind, reconnectTimeoutMs },
+        })
+      }
+    }
+    if (pendingExpiry.get(run.id) === pending) pendingExpiry.delete(run.id)
+    clearTimeout(pending.timer)
+  } catch (err) {
+    console.error(`[server] Could not fail unadopted run ${run.id}:`, err)
+    reporter.captureException(err, { tags: { component: 'server', op: 'orphanReconcile', runId: run.id } })
+    if (pendingExpiry.get(run.id) !== pending) return
     pending.claim = 'pending'
-    return
+    pending.expiredWhileAdopting = false
+    armExpiry(pending, EXPIRY_RETRY_MS)
   }
+}
 
-  const text = reconnectExpiryMessage(reconnectTimeoutMs)
-  const endedAt = Date.now()
-  const durationMs = endedAt - run.startedAt
-  if (pending.claim !== 'expiring') return
-  const updated = await updateRunIfRunning(run.id, {
-    status: 'failed',
-    endedAt,
-    durationMs,
-    lastLine: text.slice(0, 500),
-  })
-  if (!updated) {
-    if (pending.claim === 'expiring') pending.claim = 'pending'
-    return
+/**
+ * Keep an adopted run's credentials current. The process that launched it took
+ * its timers with it, and how old the worker's tokens are is unknown, so both
+ * kinds are renewed immediately.
+ */
+async function resumeCredentialRefresh(
+  runId: string,
+  handle: WorkerHandle,
+  orch: Pick<RunOrchestration, 'emitSystemMessage' | 'onFinalized'>
+): Promise<void> {
+  try {
+    const sources = await getRunCredentialSources(runId)
+    if (!sources) return
+    if (sources.repo) void startRepoTokenRefresh(runId, sources.repo, handle, orch)()
+    if (sources.mcpServers.length > 0) {
+      // An empty value differs from every token, so each one is sent.
+      const servers = sources.mcpServers.map((s) => ({ ...s, authorization: '' }))
+      void startMcpAuthRefresh(runId, servers, handle, orch)()
+    }
+  } catch (err) {
+    console.error(`[server] Could not resume credential refresh for run ${runId}:`, err)
+    reporter.captureException(err, { tags: { component: 'server', op: 'resumeCredentialRefresh', runId } })
   }
-  pendingExpiry.delete(run.id)
-  appendRunLog(run.id, text, run.logPath)
-
-  broadcast('run:statusChange', {
-    runId: run.id,
-    status: 'failed',
-    endedAt,
-    durationMs,
-  })
-  reporter.captureMessage(text, 'warning', {
-    tags: { component: 'server', op: 'orphanReconcile', runId: run.id },
-    extra: { workerId: run.workerId, workerKind: run.workerKind, reconnectTimeoutMs },
-  })
-  notifyRunFinalized()
 }
 
 async function bindRecoveredRun(
@@ -199,7 +239,14 @@ async function bindRecoveredRun(
     cancel: async () => {
       peekWorkerControlPlane()?.requestCancel(run.id)
     },
+    updateRepoToken: async (token) => {
+      await peekWorkerControlPlane()?.handleFor(run.id)?.updateRepoToken?.(token)
+    },
+    updateMcpAuth: async (auth) => {
+      await peekWorkerControlPlane()?.handleFor(run.id)?.updateMcpAuth?.(auth)
+    },
   }
+  let refreshing = false
 
   const sink = {
     ...orch.sink,
@@ -219,6 +266,9 @@ async function bindRecoveredRun(
       orch.register(handle)
       recoveredBindings.set(run.id, binding)
       clearExpiry(run.id)
+      if (refreshing) return
+      refreshing = true
+      void resumeCredentialRefresh(run.id, handle, orch)
     },
     onAbandoned: () => {
       orch.abort()
@@ -239,7 +289,7 @@ export async function recoverRemoteRun(
   workerId: string,
   broadcast: BroadcastFn
 ): Promise<RecoverRunResult> {
-  beginAdoption(runId)
+  if (!beginAdoption(runId)) return undefined
   try {
     const run = await getRun(runId)
     const kinds = recoverableKindSet()
@@ -259,9 +309,17 @@ export async function recoverRemoteRun(
       }
     }
 
+    // This process already owns the run and holds its outcome, which it is still
+    // trying to save. A second owner would replay the exit over that outcome.
+    if (getActiveRunIds().has(runId) && !recoveredBindings.has(runId)) {
+      abandonAdoption(runId)
+      return undefined
+    }
+
     const binding = await bindRecoveredRun(run, broadcast)
     const latest = await getRun(runId)
-    if (!latest || latest.status !== 'running') {
+    const pending = pendingExpiry.get(runId)
+    if (!latest || latest.status !== 'running' || (pending && (pending.claim === 'expiring' || pending.claim === 'adopted'))) {
       binding.onAbandoned?.()
       return undefined
     }
@@ -269,6 +327,35 @@ export async function recoverRemoteRun(
   } catch (err) {
     abandonAdoption(runId)
     throw err
+  }
+}
+
+function clearImmediateRetry(runId: string): void {
+  const entry = pendingImmediateRetries.get(runId)
+  if (!entry) return
+  clearTimeout(entry.timer)
+  pendingImmediateRetries.delete(runId)
+}
+
+function armImmediateRetry(entry: PendingImmediateRetry): void {
+  clearTimeout(entry.timer)
+  entry.timer = setTimeout(() => void retryImmediateOrphan(entry), EXPIRY_RETRY_MS)
+  entry.timer.unref()
+}
+
+async function retryImmediateOrphan(entry: PendingImmediateRetry): Promise<void> {
+  if (pendingImmediateRetries.get(entry.run.id) !== entry) return
+  try {
+    await failOrphanedRun(entry.run, entry.text, entry.broadcast)
+    if (pendingImmediateRetries.get(entry.run.id) === entry) {
+      pendingImmediateRetries.delete(entry.run.id)
+    }
+    clearTimeout(entry.timer)
+  } catch (err) {
+    console.error(`[server] Could not fail orphaned run ${entry.run.id}:`, err)
+    reporter.captureException(err, { tags: { component: 'server', op: 'orphanReconcile', runId: entry.run.id } })
+    if (pendingImmediateRetries.get(entry.run.id) !== entry) return
+    armImmediateRetry(entry)
   }
 }
 
@@ -284,20 +371,30 @@ export async function reconcileOrphanedRuns(
     else immediate.push(run)
   }
 
+  const failedImmediate: ExecutionRun[] = []
   for (const run of immediate) {
     const text = immediateFailMessage(run, recoverableKinds)
-    appendRunLog(run.id, text, run.logPath)
-    await updateRun(run.id, { status: 'failed', endedAt: Date.now() })
+    try {
+      if (await failOrphanedRun(run, text, opts.broadcast)) {
+        failedImmediate.push(run)
+      }
+    } catch (err) {
+      console.error(`[server] Could not fail orphaned run ${run.id}:`, err)
+      reporter.captureException(err, { tags: { component: 'server', op: 'orphanReconcile', runId: run.id } })
+      const entry: PendingImmediateRetry = { timer: undefined, run, text, broadcast: opts.broadcast }
+      pendingImmediateRetries.set(run.id, entry)
+      armImmediateRetry(entry)
+    }
   }
-  if (immediate.length > 0) {
-    console.log(`[server] Marked ${immediate.length} orphaned run(s) as failed`)
+  if (failedImmediate.length > 0) {
+    console.log(`[server] Marked ${failedImmediate.length} orphaned run(s) as failed`)
     reporter.captureMessage(
-      `Marked ${immediate.length} orphaned run(s) as failed on startup — the previous Conduit ` +
+      `Marked ${failedImmediate.length} orphaned run(s) as failed on startup — the previous Conduit ` +
         `process exited mid-run (deploy, crash, OOM, or disk-pressure eviction).`,
       'warning',
       {
         tags: { component: 'server', op: 'orphanReconcile' },
-        extra: { count: immediate.length, runIds: immediate.map((r) => r.id) },
+        extra: { count: failedImmediate.length, runIds: failedImmediate.map((r) => r.id) },
       }
     )
   }
@@ -305,6 +402,7 @@ export async function reconcileOrphanedRuns(
   const handle: OrphanReconcileHandle = {
     stop() {
       for (const runId of [...pendingExpiry.keys()]) clearExpiry(runId)
+      for (const runId of [...pendingImmediateRetries.keys()]) clearImmediateRetry(runId)
       if (activeReconcile === handle) activeReconcile = null
     },
     adopted(runId: string) {
@@ -313,18 +411,17 @@ export async function reconcileOrphanedRuns(
   }
 
   for (const run of pending) {
-    const timer = setTimeout(() => {
-      void failUnadoptedRemote(run, opts.reconnectTimeoutMs, opts.broadcast)
-    }, opts.reconnectTimeoutMs)
-    timer.unref()
-    pendingExpiry.set(run.id, {
-      timer,
+    const entry: PendingExpiry = {
+      timer: undefined,
       claim: 'pending',
+      adoptingCount: 0,
       expiredWhileAdopting: false,
       run,
       reconnectTimeoutMs: opts.reconnectTimeoutMs,
       broadcast: opts.broadcast,
-    })
+    }
+    pendingExpiry.set(run.id, entry)
+    armExpiry(entry, opts.reconnectTimeoutMs)
   }
 
   activeReconcile = handle

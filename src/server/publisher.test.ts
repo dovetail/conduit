@@ -513,4 +513,14 @@ describe('postToSlack threads', () => {
     await expect(postToSlack(bot, 'Head\n<!--CONDUIT:THREAD-->\nBody')).rejects.toThrow('channel_not_found')
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+
+  it('bounds outbound Slack requests with an AbortSignal timeout', async () => {
+    stubSlack({ ok: true }, { ok: true, ts: '1700000000.000100' })
+
+    await postToSlack({ webhookUrl: 'https://hooks.slack.com/services/T/B/X', channel: 'C123' }, 'Hello')
+    expect(fetchMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal)
+
+    await postToSlack(bot, 'Hello')
+    expect(fetchMock.mock.calls[1][1].signal).toBeInstanceOf(AbortSignal)
+  })
 })

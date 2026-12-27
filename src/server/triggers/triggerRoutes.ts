@@ -4,6 +4,10 @@ import type { TriggerService } from './triggerService'
 import type { TriggerContext, SlackTriggerConfig, WebhookTriggerConfig } from '../../shared/types'
 import { getTrigger, listAllEnabledTriggers } from '../../main/db/queries/triggers'
 import { getSlackSigningSecret } from '../store'
+import { reporter } from '../observability'
+
+/** How long a webhook sender is asked to wait before resending to a busy agent. */
+const BUSY_RETRY_AFTER_SECONDS = 300
 
 /**
  * Create Express routes for inbound trigger endpoints.
@@ -83,7 +87,10 @@ export function createTriggerRoutes(triggerService: TriggerService): Router {
               threadTs: event.thread_ts as string | undefined,
             },
           }
-          triggerService.executeTrigger(trigger.id, context)
+          triggerService.executeTrigger(trigger.id, context).catch((err: unknown) => {
+            console.error(`[triggers] Slack execution failed for ${trigger.id}:`, err)
+            reporter.captureException(err, { tags: { component: 'triggers', triggerId: trigger.id } })
+          })
         }
 
         return
@@ -132,9 +139,16 @@ export function createTriggerRoutes(triggerService: TriggerService): Router {
       payload: JSON.stringify(req.body),
     }
 
-    const run = await triggerService.executeTrigger(triggerId, context)
-    if (run) {
-      res.status(202).json({ runId: run.id, status: run.status })
+    const outcome = await triggerService.executeTrigger(triggerId, context)
+    if (outcome.status === 'started') {
+      res.status(202).json({ runId: outcome.run.id, status: outcome.run.status })
+    } else if (outcome.status === 'busy') {
+      // 503 rather than 409: senders that retry do so on 5xx, and a retry is the
+      // only way this payload still reaches the agent.
+      res
+        .status(503)
+        .set('Retry-After', String(BUSY_RETRY_AFTER_SECONDS))
+        .json({ error: 'The agent already has a run in progress', runId: outcome.error.runId })
     } else {
       res.status(500).json({ error: 'Failed to start run' })
     }

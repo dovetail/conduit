@@ -67,12 +67,16 @@ Use `wss://` outside localhost — RunSpecs carry resolved secrets.
 **Protocol** (`src/shared/workerControl.ts` — types only): worker→server
 `worker:hello` (capabilities: which runner CLIs are on PATH; `activeRunIds` plus
 `pendingRunIds` for unacked delivery so a worker that finished while disconnected
-can still be adopted), `worker:heartbeat` (30s lease with active run ids),
+can still be adopted), `worker:heartbeat` (30s lease with active run ids; also
+sent at once on accepting a run). Both carry an optional `preparingRunIds`:
+accepted runs whose workspace is not ready yet. It is a field and not a message
+type because servers close the socket on a type they do not know.
 `run:started`, `run:event` (batched), `run:exit` — started/event/exit frames carry
 a per-run delivery sequence. Server→worker `run:assign` (RunSpec plus
 `reconnectTimeoutMs`), `run:ack` (highest contiguous sequence durably applied),
 `run:resume` (replay from the durable cursor), `run:reject`, `run:cancel`,
-`run:credentials` (a freshly minted GitHub App token every 45 minutes; the
+`run:credentials` (a freshly minted GitHub App token every 15 minutes, and at once when a run is
+  adopted after a server restart; the
 worker re-points the checkout's tokenized `origin` and the `gh` wrapper it puts
 on PATH, since installation tokens expire after an hour — older workers ignore it),
 `run:mcpAuth` (renewed MCP OAuth bearers keyed by server key; see MCP OAuth
@@ -106,7 +110,9 @@ disconnected. So the server re-drives it: `run:resume` at the durable cursor
 after an exponential backoff (`exitRetryInitialDelayMs`/`exitRetryMaxDelayMs`),
 which makes the worker rewind and resend. Re-drives are bounded by one delivery
 window from the first failure; if the state is still not durable by then the
-delivery is rejected and the run failed, so a one-shot task cannot bill forever —
+delivery is rejected and the assignment dropped without turning the already
+received outcome into a failure (the runner keeps retrying its recorded status
+in the background), so a one-shot task cannot bill forever —
 except while a finalize is still in flight, which owns the outcome and is waited
 out rather than rejected (a slow commit must not be rejected and then ACKed).
 A disconnect mid-way cancels the re-drive and hands recovery back to the normal
@@ -120,10 +126,27 @@ bounded ledger, so a reject that arrives while the CLI is still spawning still
 cancels the handle rather than leaking the process. A one-shot worker exits
 non-zero after a rejected or expired delivery.
 
-**Lease**: 75s without a hello, heartbeat, or run frame (`WORKER_LEASE_MS`)
-means the worker is dead; its in-memory assignments are failed. That is distinct
-from a socket close, which detaches a started remote assignment for the
-reconnect window instead of synthesizing immediate failure.
+**Workspace preparation**: `run:started` is sent only once the clone is done and
+the CLI is up, which takes minutes for a large repo. The assign timeout therefore
+covers only a worker that never acknowledges the run; once the run appears in
+`preparingRunIds` it has `CONDUIT_WORKER_PREPARE_TIMEOUT_MS` from assignment
+instead, and that budget keeps counting across reconnects. `run:cancel` during
+preparation ends the run immediately with `run:exit` `stopped`; the clone itself
+is not interrupted, and a CLI it still leads to is killed.
+
+**Lease**: 75s without receiving any frame (`WORKER_LEASE_MS`) means the
+connection is useless, not that the worker is dead. The server terminates the
+socket and treats it like any other disconnect.
+
+**Disconnect**: started and preparing runs are detached and wait one reconnect
+window for the same worker; a run the worker never acknowledged fails at once.
+If the window lapses after a lease expiry the error says contact was lost and the
+worker did not reconnect.
+
+**Confirmed termination**: `WorkerControlPlane.workerTerminated(workerId, reason)`
+is for factories that know the compute is gone. It fails every unsettled run of
+that worker immediately with `reason`, except one whose `run:exit` was already
+received: that result is kept, and saving it is retried from memory if needed.
 
 **Reconnect**: the worker retries with capped exponential backoff from the first
 disconnect (default five minutes, `CONDUIT_WORKER_RECONNECT_TIMEOUT_MS`, sent on
@@ -135,12 +158,17 @@ completion until `run:exit` is acknowledged. If the window expires, the worker
 cancels still-active execution and exits non-zero.
 
 **Server shutdown hands runs over.** A graceful server `SIGTERM` fails only
-assignments that have not started; started remote/eks/fargate runs stay
+assignments that have not started (including ones still preparing, which have no
+`workerId` recorded to recover by); started remote/eks/fargate runs stay
 `running` in the database (`WorkerControlPlane.stop()` never touches their
-sinks) and the Fargate factory stops only tasks whose worker never started the
-run. During a rolling deploy of the *server*, in-flight remote runs therefore
-survive: the worker reconnects to the replacement and replays from the durable
-cursor.
+sinks) and the Fargate/EKS factories stop or delete only tasks/Jobs whose worker
+never started the run (waiting for any in-flight launch within an 8s deadline).
+Before flushing error reports, shutdown awaits held retry notices and failed
+unstarted-run notices (up to 11s, above the 10s per-request publish timeout),
+keeping the worst-case shutdown under Kubernetes' default 30s grace
+(8s factory + 11s notices + 2s reporter flush + 6s HTTP drain = 27s). During a
+rolling deploy of the *server*, in-flight remote runs therefore survive: the
+worker reconnects to the replacement and replays from the durable cursor.
 
 **Worker shutdown is not a delivery guarantee.** A worker's `SIGINT`/`SIGTERM`
 cancel active runs and exit; they do not wait for unacked frames to drain. A `SIGTERM`
@@ -150,11 +178,17 @@ fails when the lease lapses. Drain worker pods by stopping new assignment and
 waiting for runs to finish, not by relying on the shutdown path.
 
 **Server replacement**: startup reconciliation still fails `local` / missing-kind
-orphans immediately. Remote/eks/fargate runs with a recorded `workerId` stay
-`running` until a matching worker reconnects or the reconnect window elapses.
-Unadopted remotes fail with
+orphans immediately (retrying every 30s if the database rejects the write, until
+stopped). Remote/eks/fargate runs with a recorded `workerId` stay `running`
+until a matching worker reconnects or the reconnect window elapses (adoption is
+refused while expiry is committing, and remains possible later if the expiry
+write fails). Unadopted remotes fail with
 `Run did not finish — remote worker did not reconnect within <ms>ms after the Conduit server restarted.`
-(not the in-process detach reason). Recovery assumes the existing database and
+(not the in-process detach reason). Runs failed this way record `lastLine` and
+duration, broadcast, and publish the failure notice once (`failOrphanedRun`).
+An adopted run's GitHub App token and MCP bearers are renewed at once and then on
+the usual intervals, from the sources saved at launch in `runs.credential_sources`
+(no secrets; runs without it are not refreshed). Recovery assumes the existing database and
 `CONDUIT_DATA_DIR` run-log storage survive the web-server process — the same
 durability already required for run history. Discarding both stores is outside
 this guarantee.
@@ -164,13 +198,18 @@ this guarantee.
 |----------|-------------|
 | `CONDUIT_WORKER_FACTORY` | `local` (default), `remote`, `eks`, or `fargate` |
 | `CONDUIT_WORKER_TOKEN` | Shared secret for /ws/worker upgrades |
-| `CONDUIT_WORKER_ASSIGN_TIMEOUT_MS` | run:assign → run:started timeout (default 120000) |
+| `CONDUIT_WORKER_ASSIGN_TIMEOUT_MS` | How long a worker may take to acknowledge a run (default 120000). Older workers do not report preparation, so for them it runs until run:started. |
+| `CONDUIT_WORKER_PREPARE_TIMEOUT_MS` | run:assign → run:started limit once the worker reports it is preparing (default 1800000) |
 | `CONDUIT_WORKER_CONNECT_TIMEOUT_MS` | `assignTo` wait for a named worker to dial in (default 600000) |
 | `CONDUIT_WORKER_RECONNECT_TIMEOUT_MS` | Delivery/reconnect window in ms (default 300000, clamped to 2147483647). Resolved once on the server and sent on every `run:assign`; tests inject short values. |
 | `CONDUIT_RUN_LOG_MAX_BYTES` | Per-run log cap in bytes (default 524288000, `0` disables). Applies to local writes and durable remote appends alike. |
+| `CONDUIT_RUN_OVERDUE_MS` | Age at which a run blocking a trigger is reported as an error (default 21600000 / 6h). |
 
 **Worker env**: `CONDUIT_SERVER_URL` (`ws(s)://<host>/ws/worker`),
-`CONDUIT_WORKER_TOKEN`, `CONDUIT_WORKER_ID` (default `<hostname>-<pid>`).
+`CONDUIT_WORKER_TOKEN`, `CONDUIT_WORKER_ID` (default `<hostname>-<pid>`),
+`CONDUIT_WORKER_ONE_SHOT` (`true`/`1`/`yes`), `CONDUIT_WORKER_IDLE_TIMEOUT_MS`
+(one-shot only: exit non-zero if no `run:assign` arrives within this window from
+process start, whether connected or still retrying to connect; default 900000 / 15m).
 
 ## Cloud worker factories (EKS / Fargate)
 
@@ -212,10 +251,36 @@ task stays running while the worker retries delivery; once the terminal ACK
 arrives the one-shot worker exits and the task reaches `STOPPED`. A replacement
 server does not need the old factory's in-memory task ARN for that normal path.
 
+While runs execute, one shared `DescribeTasks` poll (every
+`CONDUIT_FARGATE_TASK_POLL_INTERVAL_MS`, default 15000) covers all of their
+tasks. When a task's worker container has exited, the run fails through
+`WorkerControlPlane.workerTerminated` with the ECS exit code and stop reason.
+Failed polls and `MISSING` tasks never fail a run; the lease covers those. The
+poll knows only tasks this process started, so a run adopted after a server
+restart is not watched. EKS Jobs are not watched at all.
+
+A finished run's task (or EKS Job) is stopped only once its outcome is recorded,
+because the worker may be asked to resend the exit frame, or after the delivery
+window plus a minute.
+
+**Memory**: on Linux the agent CLI is spawned with a raised `oom_score_adj`,
+which its children inherit, so an out-of-memory kill takes them rather than the
+worker (`src/server/workers/oomPreference.ts`). It does not help where the
+container sets `memory.oom.group`, and it has not been verified on Fargate. The
+heap cap (`memoryCapMb`) is per Node process: it does not limit how many run at
+once, and a value above Node's default (about 2 GiB in an 8 GiB task) raises the
+ceiling.
+
 **Remote run specifics**: repo agents use `workspace.kind: 'repo-clone'` — a
 shallow clone straight from the remote with the run's short-lived token (no
 server bare-clone dependency); `fixedDir` agents are rejected for remote (the
-path only exists on the server host). The worker sweeps its own workspaces and
+path only exists on the server host). The clone (`cloneRunWorkspace` in
+`src/server/gitOps.ts`) retries transient network failures twice (after 5s and
+20s, into an emptied directory) inside one 13-minute budget; an attempt that
+timed out leaves its retry only the remainder. Auth, missing repo/branch,
+host-key and disk-full failures are never retried. With the config writes that
+follow, workspace prep is bounded at about 14 minutes, so the server's
+assign → started timeout must be longer than that for the retries to matter. The worker sweeps its own workspaces and
 per-run configs post-run plus a startup sweep (6h grace). Runs record
 `workerKind`/`workerId` (`runs` columns) for traceability.
 
@@ -234,7 +299,11 @@ per-run configs post-run plus a startup sweep (6h grace). Runs record
 - `src/main/utils/mcpConfigFile.ts` — `writeMcpConfigContent`/`deleteMcpConfig` (DB-free, worker-safe)
 
 **Conventions**: the one-live-run-per-agent rule is DB-backed
-(`getRunningRunForAgent`) so it holds across factories/pods; factories roll back
+(`getRunningRunForAgent`) so it holds across factories/pods, with an in-process claim
+closing the gap before the run record exists. A refused start throws `AgentBusyError`
+(`src/server/agentBusy.ts`): a trigger that meets a live run is logged as a skip, but it
+is reported as an error when nothing in the process owns the running row or the run is
+older than `CONDUIT_RUN_OVERDUE_MS`. Factories roll back
 any workspace/config they created when `startRun` throws; `fixedDir` workspaces
 are local-only.
 
@@ -271,7 +340,7 @@ cost. Types live in `src/shared/types.ts` (`RunUsage`); parsing/formatting in
 - Stopped/failed runs report session time; usage only if the CLI got far enough to
   emit a `result` event.
 
-## Transient Provider Retry
+## Retry of Triggered Runs
 
 A triggered run (cron/webhook/slack — not manual) that fails within 15 minutes with a
 transient model-provider error (`failureKind: provider_unavailable`, e.g. cursor-agent's
@@ -281,8 +350,18 @@ the server instead of announcing a failure: up to 2 retries after 5 and 15 minut
 notice; the final attempt publishes as normal. Runs that lasted longer are not retried
 (they may already have pushed branches or opened PRs). Retries ride on
 `TriggerContext.retry`; the timer is in-memory, so a restart during the backoff leaves
-the original failure on record. Code: `src/server/runRetry.ts`, `scheduleRunRetry` in
-`src/server/runner.ts`.
+the original failure on record. A graceful shutdown, or a retry that cannot start,
+publishes the failure it was holding back. Code: `src/server/runRetry.ts`,
+`scheduleRunRetry` in `src/server/runner.ts`.
+
+**Worker never started** — the same retries cover a triggered run that failed before its
+CLI ran (`src/server/runStartFailure.ts`). Only `fargate` qualifies, because it confirms
+the task has stopped before reporting a failure (when stopping the task fails, the error
+is marked `retryable: false` so two CLIs cannot run; EKS deletes Jobs in the background
+without confirming pod termination). A boolean `retryable` on the
+factory's error decides; otherwise a refused launch (an error with a `cause`) is retried
+only if AWS marked it temporary. Preparation failures, broken repo
+credentials or sync, and runs that produced output are never retried.
 
 **Cursor session resume (long runs)** — the run-level retry above deliberately skips runs
 past 15 minutes, but cursor-agent also loses its HTTP/2 stream to the Cursor API late
@@ -615,6 +694,7 @@ All data lives under `~/.conduit/` (or `$CONDUIT_DATA_DIR`):
 - `conduit.db` — SQLite database
 - `logs/` — NDJSON run logs (`{runId}.jsonl`), plus a `{runId}.jsonl.cursor` sidecar for remote runs whose log hit the size cap
 - `repos/` — Bare git clones for managed repositories; each run gets an isolated worktree under `repos/<id>/worktrees-run/<uuid>`
+  The 5-minute sync fetch retries transient network failures in place (same policy as the run clone); if they persist the repo goes to `error`, the failure is reported once per streak, and later syncs back off from 10 min to 4 h. Remote runs never wait on this clone, except that an `sshkey` repo needs one successful sync to pin its host key
 - `prefs.json` — Key-value preferences (GitHub PAT stored as base64)
 
 Repo-less runs instead use an ephemeral workspace `os.tmpdir()/conduit-<runId>-<rand>` plus a per-run MCP config `os.tmpdir()/conduit-mcp-<runId>.json`.

@@ -11,9 +11,12 @@
  *   CONDUIT_SERVER_URL    ws(s)://<conduit-host>/ws/worker
  *   CONDUIT_WORKER_TOKEN  shared secret matching the server's token
  * Optional env:
- *   CONDUIT_WORKER_ID         stable identity (default: <hostname>-<pid>)
- *   CONDUIT_WORKER_ONE_SHOT   true/1/yes — accept one assigned run, then exit
- *                             (Fargate). Unset/false keeps pooled reconnect.
+ *   CONDUIT_WORKER_ID               stable identity (default: <hostname>-<pid>)
+ *   CONDUIT_WORKER_ONE_SHOT         true/1/yes — accept one assigned run, then exit
+ *                                   (Fargate). Unset/false keeps pooled reconnect.
+ *   CONDUIT_WORKER_IDLE_TIMEOUT_MS  one-shot only: exit non-zero if no run:assign
+ *                                   arrives within this window from process start
+ *                                   (default: 900000 / 15m).
  *
  * Workers are trusted execution environments: RunSpecs carry resolved secrets
  * (API keys, git tokens, MCP OAuth headers), so the channel must be TLS
@@ -25,7 +28,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { execFileSync } from 'child_process'
 import type { RunnerType } from '../shared/types'
-import type { RunSpec, WorkerEventSink, WorkerHandle } from '../shared/worker'
+import type { RunSpec, WorkerEventSink, WorkerExitStatus, WorkerHandle } from '../shared/worker'
 import type {
   ServerToWorkerMessage,
   WorkerCapabilities,
@@ -36,11 +39,13 @@ import {
   WORKER_HEARTBEAT_INTERVAL_MS,
 } from '../shared/workerControl'
 import { LocalWorkerFactory } from '../server/workers/localWorker'
+import { startRunMemoryWatch } from '../server/memoryPressure'
 import { deleteMcpConfig } from '../main/utils/mcpConfigFile'
 import { deleteClaudeConfig } from '../main/utils/claudeConfig'
 import { deleteWorkspace } from '../main/execution/workspace'
-import { removeWorktree } from '../server/gitOps'
-import { isWorkerOneShot } from './oneShot'
+import { redactCredentials, removeWorktree } from '../server/gitOps'
+import { redactFailureLastLine } from '../server/runFailure'
+import { isWorkerOneShot, startOneShotIdleWatchdog } from './oneShot'
 import { createEventFlushQueue } from './eventFlush'
 import { createReliableDeliveryQueue, type ReliableDeliveryQueue } from './reliableDelivery'
 import {
@@ -58,6 +63,7 @@ import {
   shouldShutdownAfterDelivery,
   shutdownExitCode,
 } from './reconnectPolicy'
+import { createRedrain } from './redrain'
 import { createIdempotentShutdown, sendWsJson } from './wsSend'
 import {
   beginPing,
@@ -85,12 +91,22 @@ if (!SERVER_URL || !TOKEN) {
  *  can exit and release file handles first (mirrors the server's cleanup). */
 const WORKSPACE_CLEANUP_DELAY_MS = 30_000
 
+/** Keeps a start error's frame small; git can print a lot before it fails. */
+const START_ERROR_MAX_CHARS = 2_000
+
+/** Delay before resending frames whose write failed on a live connection. */
+const REDRAIN_DELAY_MS = 1_000
+
 /** Grace for the startup sweep of leftover workspaces from a crashed worker. */
 const STALE_WORKSPACE_GRACE_MS = 6 * 60 * 60 * 1000 // 6h
 
 const factory = new LocalWorkerFactory()
 const handles = new Map<string, WorkerHandle>()
+/** Accepted runs whose CLI is not up yet (cloning, writing configs), with how to
+ *  cancel each: there is no handle to cancel until the CLI is spawned. */
+const preparing = new Map<string, () => void>()
 const deliveryQueues = new Map<string, ReliableDeliveryQueue>()
+const memoryWatches = new Map<string, () => void>()
 const rejectedRuns = createRejectedRunLedger()
 const policy = createReconnectPolicy({
   timeoutMs: resolveWorkerReconnectTimeoutMs(),
@@ -108,8 +124,54 @@ let shuttingDown = false
  *  delivery is acknowledged; they do not exit on a dropped control plane. */
 let acceptedAssignment = false
 
+const idleWatchdog = startOneShotIdleWatchdog({
+  onTimeout: (timeoutMs) => {
+    if (
+      shuttingDown ||
+      acceptedAssignment ||
+      handles.size > 0 ||
+      preparing.size > 0 ||
+      deliveryQueues.size > 0
+    ) {
+      return
+    }
+    console.error(
+      `[worker] One-shot worker did not receive an assignment within ${timeoutMs}ms — exiting`
+    )
+    void shutdown(1)
+  },
+})
+
 function send(msg: WorkerToServerMessage, timeoutMs?: number): Promise<void> {
   return sendWsJson(ws, msg, timeoutMs)
+}
+
+const redrain = createRedrain({
+  delayMs: REDRAIN_DELAY_MS,
+  socket: () => ws,
+  drain: () => {
+    for (const delivery of deliveryQueues.values()) void drainOrDefer(delivery)
+  },
+})
+
+async function sendFrame(frame: WorkerToServerMessage): Promise<void> {
+  try {
+    await send(frame)
+  } catch (err) {
+    redrain.schedule()
+    throw err
+  }
+}
+
+/** Sent on an interval as the lease, and at once when a run is accepted so the
+ *  server knows its assignment arrived and a long clone is not a dead worker. */
+function sendHeartbeat(): Promise<void> {
+  return send({
+    type: 'worker:heartbeat',
+    workerId: WORKER_ID,
+    activeRunIds: [...handles.keys()],
+    preparingRunIds: [...preparing.keys()],
+  })
 }
 
 function commandExists(binary: string): boolean {
@@ -121,12 +183,21 @@ function commandExists(binary: string): boolean {
   }
 }
 
+let capabilities: WorkerCapabilities | null = null
+
+/**
+ * Which runner CLIs are on PATH. Not probed again while runs are in flight: the
+ * probes block the process, for many seconds on a machine busy cloning, and
+ * would hold up the hello that lets the server re-adopt those runs.
+ */
 function detectCapabilities(): WorkerCapabilities {
+  if (capabilities && deliveryQueues.size > 0) return capabilities
   const runners: RunnerType[] = []
   if (commandExists('claude')) runners.push('claude')
   if (commandExists('amp')) runners.push('amp')
   if (commandExists('cursor-agent')) runners.push('cursor')
-  return { runners, version: PROTOCOL_VERSION }
+  capabilities = { runners, version: PROTOCOL_VERSION }
+  return capabilities
 }
 
 /**
@@ -157,7 +228,7 @@ function cleanupAfterRun(runId: string, handle: WorkerHandle): void {
  *  are safe to delete. */
 function sweepStaleArtifacts(): void {
   const cutoff = Date.now() - STALE_WORKSPACE_GRACE_MS
-  const activeRunIds = new Set(handles.keys())
+  const activeRunIds = new Set([...handles.keys(), ...preparing.keys()])
   let entries: fs.Dirent[]
   try {
     entries = fs.readdirSync(os.tmpdir(), { withFileTypes: true })
@@ -196,9 +267,10 @@ function maybeExitAfterDelivery(deliveryExpired = false): void {
 
 async function drainOrDefer(delivery: ReliableDeliveryQueue): Promise<void> {
   try {
-    await delivery.drain((frame) => send(frame))
+    await delivery.drain(sendFrame)
   } catch {
-    // Socket write failed; run:resume after reconnect replays unwritten frames.
+    // Socket write failed: sendFrame scheduled a retry, and run:resume after a
+    // reconnect replays whatever is still unwritten.
   }
 }
 
@@ -211,37 +283,87 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
 
   const events = createEventFlushQueue({
     runId,
-    send: (frame) => send(frame),
+    send: sendFrame,
     delivery,
   })
 
+  let ended = false
+  let stopMemoryWatch: () => void = () => {}
+  const stopWatch = (): void => {
+    ended = true
+    if (memoryWatches.get(runId) === stopWatch) memoryWatches.delete(runId)
+    stopMemoryWatch()
+  }
+
+  /** Deliver the run's one terminal frame. A later end (a cancelled clone that
+   *  still finishes, a CLI killed after its cancel) has nothing left to report. */
+  const end = async (
+    status: WorkerExitStatus,
+    exitCode: number | null | undefined,
+    error?: string
+  ): Promise<void> => {
+    if (ended) return
+    stopWatch()
+    if (deliveryQueues.get(runId) !== delivery) return
+    const handle = handles.get(runId)
+    handles.delete(runId)
+    await recordLocalExit(events, delivery, { type: 'run:exit', runId, status, exitCode, error })
+    await drainOrDefer(delivery)
+    console.log(`[worker] Run ${runId} exited: ${status} (code ${exitCode ?? 'n/a'})`)
+    if (handle) cleanupAfterRun(runId, handle)
+    maybeExitAfterDelivery()
+  }
+
   const sink: WorkerEventSink = {
     onEvent: (ev) => {
-      events.push(ev)
+      if (!ended) events.push(ev)
     },
     onError: (err) => {
       sink.onEvent({ kind: 'raw', stream: 'system', text: `\n[Error: ${err.message}]\n` })
     },
     onExit: (status, exitCode) => {
-      void (async () => {
-        if (!deliveryQueues.has(runId)) return
-        const handle = handles.get(runId)
-        handles.delete(runId)
-        await recordLocalExit(events, delivery, { type: 'run:exit', runId, status, exitCode })
-        await drainOrDefer(delivery)
-        console.log(`[worker] Run ${runId} exited: ${status} (code ${exitCode ?? 'n/a'})`)
-        if (handle) cleanupAfterRun(runId, handle)
-        maybeExitAfterDelivery()
-      })()
+      void end(status, exitCode)
     },
   }
 
+  stopMemoryWatch = startRunMemoryWatch((text) => {
+    sink.onEvent({ kind: 'raw', stream: 'system', text })
+  })
+  memoryWatches.get(runId)?.()
+  memoryWatches.set(runId, stopWatch)
+
+  // A clone cannot be interrupted, so a cancel reports the run as stopped right
+  // away and whatever the clone leads to is discarded below.
+  let cancelled = false
+  preparing.set(runId, () => {
+    cancelled = true
+    preparing.delete(runId)
+    void end('stopped', null)
+  })
+  void sendHeartbeat().catch(() => {
+    // The interval heartbeat repeats this; the reconnect hello does if the socket is gone.
+  })
+
   try {
     const handle = await factory.startRun(spec, sink)
+    if (cancelled || shuttingDown) {
+      stopWatch()
+      await handle.cancel()
+      cleanupAfterRun(runId, handle)
+      return
+    }
+    preparing.delete(runId)
     // A run:reject can land while the CLI was still being spawned; installing
     // through the ledger cancels such a handle instead of leaking the process.
-    const installed = await installUnlessRejected(rejectedRuns, runId, handle, handles)
+    const installed = await installUnlessRejected(
+      rejectedRuns,
+      runId,
+      handle,
+      handles,
+      memoryWatches
+    )
     if (!installed) {
+      stopWatch()
       deliveryQueues.delete(runId)
       cleanupAfterRun(runId, handle)
       maybeExitAfterDelivery(true)
@@ -252,15 +374,15 @@ async function execute(spec: RunSpec, assignId?: string): Promise<void> {
   } catch (err) {
     // Prep failed (clone, config write, spawn args) — the factory rolled back
     // its partial work; tell the server so the run is marked failed.
-    console.error(`[worker] Failed to start run ${runId}:`, err)
-    await recordLocalExit(events, delivery, {
-      type: 'run:exit',
-      runId,
-      status: 'failed',
-      exitCode: null,
-    })
-    await drainOrDefer(delivery)
-    maybeExitAfterDelivery()
+    const reason = err instanceof Error ? err.message : String(err)
+    const redacted = redactFailureLastLine(redactCredentials(reason)).slice(0, START_ERROR_MAX_CHARS)
+    console.error(`[worker] Failed to start run ${runId}: ${redacted}`)
+    if (cancelled) {
+      stopWatch()
+      return
+    }
+    preparing.delete(runId)
+    await end('failed', null, redacted)
   }
 }
 
@@ -278,7 +400,7 @@ function applyAck(runId: string, sequence: number): void {
 function applyResume(runId: string, sequence: number): void {
   const delivery = deliveryQueues.get(runId)
   if (!delivery) return
-  void replayFromCursor(delivery, sequence, (frame) => send(frame))
+  void replayFromCursor(delivery, sequence, sendFrame)
     .then((accepted) => {
       // Only an accepted cursor means the server adopted this run's delivery,
       // so only then may the outage deadline stop counting.
@@ -292,7 +414,8 @@ function applyResume(runId: string, sequence: number): void {
 async function applyReject(runId: string, reason: string): Promise<void> {
   console.warn(`[worker] run:reject ${runId}: ${reason}`)
   rejectedRuns.reject(runId)
-  const result = await rejectAssignedRun({ runId, handles, deliveryQueues })
+  preparing.delete(runId)
+  const result = await rejectAssignedRun({ runId, handles, deliveryQueues, memoryWatches })
   if (result.handle) {
     rejectedRuns.clear(runId)
     cleanupAfterRun(runId, result.handle)
@@ -305,12 +428,17 @@ async function applyReject(runId: string, reason: string): Promise<void> {
 
 async function expireRecovery(): Promise<void> {
   shuttingDown = true
+  idleWatchdog.cancel()
   policy.cancel()
   const pending = pendingRunIds(handles.keys(), deliveryQueues)
   console.error(
     `[worker] Delivery recovery expired — giving up on run(s): ${pending.join(', ') || '(none)'}`
   )
-  const result = await expireDeliveryRecovery({ handles, pendingRunIds: pending })
+  const result = await expireDeliveryRecovery({
+    handles,
+    pendingRunIds: pending,
+    memoryWatches,
+  })
   handles.clear()
   try {
     ws?.close(1001, 'delivery recovery expired')
@@ -369,6 +497,7 @@ function connect(): void {
       capabilities: caps,
       activeRunIds,
       pendingRunIds: pending,
+      preparingRunIds: [...preparing.keys()],
     }).catch((err) => {
       console.error('[worker] hello failed:', err)
       dropDeadSocket('Hello failed')
@@ -389,11 +518,7 @@ function connect(): void {
       pongTimer = setTimeout(() => {
         if (onPongTimeout(liveness) === 'dead') dropDeadSocket('Control-plane pong timed out')
       }, WORKER_PONG_TIMEOUT_MS)
-      void send({
-        type: 'worker:heartbeat',
-        workerId: WORKER_ID,
-        activeRunIds: [...handles.keys()],
-      }).catch(() => {
+      void sendHeartbeat().catch(() => {
         // A send timeout means the socket is not delivering. Swallowing it
         // left the worker silent until the server lease failed the run.
         dropDeadSocket('Heartbeat failed')
@@ -416,13 +541,16 @@ function connect(): void {
         return
       }
       acceptedAssignment = true
+      idleWatchdog.noteAssigned()
       if (typeof msg.reconnectTimeoutMs === 'number') {
         policy.setTimeoutMs(msg.reconnectTimeoutMs)
       }
       void execute(msg.spec, msg.assignId)
     } else if (msg.type === 'run:cancel') {
       console.log(`[worker] Cancel requested for run ${msg.runId}`)
-      void handles.get(msg.runId)?.cancel()
+      const cancelPreparation = preparing.get(msg.runId)
+      if (cancelPreparation) cancelPreparation()
+      else void handles.get(msg.runId)?.cancel()
     } else if (msg.type === 'run:credentials') {
       handles.get(msg.runId)?.updateRepoToken?.(msg.repoToken).catch((err) => {
         console.error(`[worker] Failed to refresh credentials for run ${msg.runId}:`, err)
@@ -464,20 +592,30 @@ function connect(): void {
 
 const shutdown = createIdempotentShutdown(async (exitCode) => {
   shuttingDown = true
+  idleWatchdog.cancel()
   policy.cancel()
+  for (const stop of [...memoryWatches.values()]) stop()
+  memoryWatches.clear()
   if (heartbeat) clearInterval(heartbeat)
   heartbeat = null
   console.log(`[worker] Shutting down — cancelling ${handles.size} active run(s)`)
   await factory.shutdown()
   handles.clear()
   try {
-    ws?.close(1001, 'worker shutting down')
+    if (ws?.readyState === WebSocket.OPEN) ws.close(1001, 'worker shutting down')
+    else ws?.terminate()
   } catch {
     // best-effort
   }
   // Give the close frame a moment to flush before exiting.
   await new Promise<void>((resolve) => setTimeout(resolve, 500))
   process.exit(exitCode)
+})
+
+// Node exits on an unhandled rejection by default, which would throw away an
+// hour-long run over one stray promise.
+process.on('unhandledRejection', (reason) => {
+  console.error('[worker] Unhandled rejection:', reason)
 })
 
 process.on('SIGINT', () => void shutdown())

@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   getRunnerTimeout: vi.fn(),
   resolveRunnerCredential: vi.fn(),
   startRun: vi.fn(),
+  requestCancel: vi.fn(),
   captureException: vi.fn(),
   captureMessage: vi.fn(),
 }))
@@ -58,6 +59,11 @@ vi.mock('../main/utils/claudeConfig', () => ({
 
 vi.mock('./workers', () => ({
   getWorkerFactory: () => ({ kind: 'local', startRun: (...args: unknown[]) => mocks.startRun(...args) }),
+}))
+
+vi.mock('./workerControl', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./workerControl')>()),
+  peekWorkerControlPlane: () => ({ requestCancel: mocks.requestCancel }),
 }))
 
 vi.mock('./publisher', () => ({
@@ -194,6 +200,8 @@ describe('startRunServer worker attachment', () => {
 
     expect(mocks.updateRunIfRunning).toHaveBeenCalledWith(run.id, expect.objectContaining({ status: 'stopped' }))
     expect(broadcasts).toContainEqual(['run:statusChange', { runId: run.id, status: 'stopped' }])
+    // The worker may be mid-clone, with no handle to cancel until it is done.
+    expect(mocks.requestCancel).toHaveBeenCalledWith(run.id)
 
     const handle = makeHandle()
     attach.resolve(handle)
@@ -212,6 +220,9 @@ describe('startRunServer worker attachment', () => {
         expect.objectContaining({ tags: expect.objectContaining({ op: 'attachWorker', runId: run.id }) })
       )
     )
-    expect(mocks.updateRun).toHaveBeenCalledWith(run.id, expect.objectContaining({ status: 'failed' }))
+    expect(mocks.updateRunIfRunning).toHaveBeenCalledWith(
+      run.id,
+      expect.objectContaining({ status: 'failed', lastLine: 'Failed to start run: clone failed' })
+    )
   })
 })

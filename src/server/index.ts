@@ -13,7 +13,7 @@ import { initDb } from '../main/db/index'
 import { listAgents, getAgent, createAgent, updateAgent, deleteAgent } from '../main/db/queries/agents'
 import { listRuns } from '../main/db/queries/runs'
 import { getReportLeaderboard, getReportStats, getReportTimeSeries } from './reports'
-import { startRunServer, stopRun, setRunFinalizedHook } from './runner'
+import { startRunServer, stopRun, setRunFinalizedHook, drainRunNotices } from './runner'
 import {
   getWorkerControlPlane,
   peekWorkerControlPlane,
@@ -986,6 +986,10 @@ async function start(): Promise<void> {
 
   // Graceful shutdown. K8s sends SIGTERM and waits up to
   // terminationGracePeriodSeconds (default 30s) before SIGKILL.
+  // Worst-case budget: 8s factory shutdown + 11s notice drain (exceeding the
+  // 10s per-request publish timeout) + 2s reporter flush + 6s HTTP drain = 27s.
+  const SHUTDOWN_NOTICES_TIMEOUT_MS = 11_000
+  const SHUTDOWN_HTTP_DRAIN_MS = 6_000
   let shuttingDown = false
   const shutdown = async (signal: string) => {
     if (shuttingDown) return
@@ -993,7 +997,7 @@ async function start(): Promise<void> {
     console.log(`[server] Received ${signal}, draining…`)
     httpServer.close(() => console.log('[server] HTTP server closed'))
     for (const ws of clients) ws.close(1001, 'Server shutting down')
-    triggerService.stop()
+    const retryNotices = triggerService.stop()
     repoSyncService.stop()
     dataDirSweeper.stop()
     stopMemoryMonitor()
@@ -1002,10 +1006,20 @@ async function start(): Promise<void> {
       .shutdown()
       .catch((err) => console.error('[server] Worker factory shutdown failed:', err))
     stopWorkerControlPlane()
+    let noticeTimer: NodeJS.Timeout | undefined
+    await Promise.race([
+      Promise.allSettled([retryNotices, drainRunNotices()]),
+      new Promise<void>((resolve) => {
+        noticeTimer = setTimeout(resolve, SHUTDOWN_NOTICES_TIMEOUT_MS)
+        noticeTimer.unref()
+      }),
+    ]).finally(() => {
+      if (noticeTimer) clearTimeout(noticeTimer)
+    })
     // Flush buffered error events so shutdown-time reports are delivered.
     await reporter.flush(2000).catch(() => {})
-    // Give in-flight requests up to 10s to finish, then exit.
-    setTimeout(() => process.exit(0), 10_000).unref()
+    // Give in-flight requests up to 6s to finish, then exit.
+    setTimeout(() => process.exit(0), SHUTDOWN_HTTP_DRAIN_MS).unref()
   }
   process.on('SIGTERM', () => shutdown('SIGTERM'))
   process.on('SIGINT', () => shutdown('SIGINT'))

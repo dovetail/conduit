@@ -285,6 +285,11 @@ try {
     crashLog.includes('failing this run') || crashLog.includes('Error') || crashFinal.status === 'failed',
     crashLog.includes('failing this run') ? '' : crashLog.slice(0, 160)
   )
+  check(
+    'crash: log names the exit code ECS recorded',
+    crashLog.includes('container worker exited 137'),
+    crashLog.slice(-300)
+  )
   await waitUntilIdle()
   assertNoSecrets('crash')
   assertIdle('crash')

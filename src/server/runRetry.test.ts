@@ -52,6 +52,20 @@ describe('planTransientRetry', () => {
     expect(plan({ exitCode: null })).toBeNull()
   })
 
+  it('retries a failed start by its own verdict, however long the wait for a worker was', () => {
+    const start = { lastLine: 'Failed to start run: x', exitCode: undefined, durationMs: 47 * 60_000 }
+    expect(plan({ ...start, startFailure: { retryable: true } })?.attempt).toBe(1)
+    expect(plan({ ...start, startFailure: { retryable: false } })).toBeNull()
+    expect(plan({ ...start, startFailure: { retryable: true }, triggerContext: undefined })).toBeNull()
+    expect(
+      plan({
+        ...start,
+        startFailure: { retryable: true },
+        triggerContext: { ...cron, retry: { attempt: 2, previousRunId: 'r0' } },
+      })
+    ).toBeNull()
+  })
+
   it('is off when no retries are allowed', () => {
     expect(plan({ maxAttempts: 0 })).toBeNull()
   })

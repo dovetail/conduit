@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest'
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 
 // The reporter is the only impure dependency; stub it so importing the module is
 // side-effect-free (mirrors dataDirSweeper.disk.test.ts).
@@ -12,6 +12,7 @@ import {
   shouldEscalate,
   measureMemoryPressure,
   parseMemoryStat,
+  startRunMemoryWatch,
   workingSetBytes,
 } from './memoryPressure'
 
@@ -93,5 +94,64 @@ describe('measureMemoryPressure', () => {
     expect(m.usedFraction).toBeGreaterThanOrEqual(0)
     expect(m.usedFraction).toBeLessThanOrEqual(1)
     expect(['cgroup-v2', 'cgroup-v1', 'os']).toContain(m.source)
+  })
+})
+
+describe('startRunMemoryWatch', () => {
+  const GIB = 1024 ** 3
+  let percent: number
+  let lines: string[]
+  let stop: () => void
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    percent = 50
+    lines = []
+    stop = startRunMemoryWatch((text) => lines.push(text), {
+      intervalMs: 1_000,
+      repeatMs: 60_000,
+      measure: async () => ({
+        limitBytes: 8 * GIB,
+        usedBytes: (percent / 100) * 8 * GIB,
+        usedFraction: percent / 100,
+        source: 'os',
+      }),
+    })
+  })
+
+  afterEach(() => {
+    stop()
+    vi.useRealTimers()
+  })
+
+  async function sampleAt(value: number): Promise<void> {
+    percent = value
+    await vi.advanceTimersByTimeAsync(1_000)
+  }
+
+  it('says nothing while memory is fine, then logs each level on the way up', async () => {
+    await sampleAt(60)
+    expect(lines).toEqual([])
+    await sampleAt(85)
+    await sampleAt(86)
+    await sampleAt(95)
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toContain('85% used (6963 of 8192 MiB)')
+    expect(lines[1]).toContain('95% used')
+  })
+
+  it('does not flood the log when usage hovers at a threshold, but logs a later climb', async () => {
+    for (let i = 0; i < 10; i++) await sampleAt(i % 2 ? 79 : 81)
+    expect(lines).toHaveLength(1)
+    await sampleAt(50)
+    await vi.advanceTimersByTimeAsync(60_000)
+    await sampleAt(82)
+    expect(lines).toHaveLength(2)
+  })
+
+  it('logs nothing after it is stopped', async () => {
+    stop()
+    await sampleAt(95)
+    expect(lines).toEqual([])
   })
 })

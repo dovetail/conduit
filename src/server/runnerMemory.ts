@@ -13,6 +13,12 @@
  * hard cgroup limit — documented as such. Non-Node children ignore NODE_OPTIONS
  * harmlessly.
  *
+ * What it does not bound: how many processes run at once, memory outside the V8
+ * old space (buffers, native addons, WASM), and anything that is not Node. The
+ * flag also replaces Node's own default, which follows the container limit
+ * (about 2 GiB in 8 GiB, 4 GiB in 16 GiB), so a cap above that default lets each
+ * process grow larger than no cap would.
+ *
  * Kept as a standalone, dependency-free module so the precedence + env-merging
  * logic is unit-testable without pulling in the runner's process/DB graph.
  */
