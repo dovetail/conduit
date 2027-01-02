@@ -229,6 +229,39 @@ describe('markdownToSlackMrkdwn', () => {
     )
   })
 
+  it('renders a markdown link to a Slack user ID as a bare mention without the label', () => {
+    // Regression: a headline that "tagged" someone with a markdown link to
+    // their user ID reached Slack as `<@U…|@someone>`. Slack's documented
+    // mention syntax is the bare `<@U…>`, which it expands to the user's
+    // display name, so the label has to be dropped.
+    expect(markdownToSlackMrkdwn('Approval needed [@someone](@U012AB3CD)')).toBe(
+      'Approval needed <@U012AB3CD>'
+    )
+    expect(markdownToSlackMrkdwn('Hi [@someone](@W012AB3CD)')).toBe('Hi <@W012AB3CD>')
+  })
+
+  it('passes a bare Slack user mention through instead of escaping it', () => {
+    expect(markdownToSlackMrkdwn('Hey <@U012AB3CD>, thanks for submitting your report.')).toBe(
+      'Hey <@U012AB3CD>, thanks for submitting your report.'
+    )
+    expect(markdownToSlackMrkdwn('Hey <@U012AB3CD|@someone>')).toBe('Hey <@U012AB3CD>')
+  })
+
+  it('does not turn a mention quoted in code into a real mention', () => {
+    expect(markdownToSlackMrkdwn('Write `<@U012AB3CD>` to mention someone.')).toBe(
+      'Write `&lt;@U012AB3CD&gt;` to mention someone.'
+    )
+    expect(markdownToSlackMrkdwn('Write `[@someone](@U012AB3CD)` in markdown.')).toBe(
+      'Write `[@someone](@U012AB3CD)` in markdown.'
+    )
+  })
+
+  it('keeps broadcast mentions as plain text instead of wrapping them for Slack', () => {
+    expect(markdownToSlackMrkdwn('Ping <!channel> now')).toBe('Ping &lt;!channel&gt; now')
+    expect(markdownToSlackMrkdwn('Ping [all](!channel) now')).toBe('Ping all (!channel) now')
+    expect(markdownToSlackMrkdwn('Ping [all](@here) now')).toBe('Ping all (@here) now')
+  })
+
   it('lifts a URL out of inline code so Slack does not print angle brackets around it', () => {
     // Regression: the dependency-upgrade summary quoted an error as
     // `Bad credentials (https://api.github.com/graphql)`. Slack autolinks
